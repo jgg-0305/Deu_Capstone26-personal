@@ -212,10 +212,11 @@ function SourceTile({ source, selected, onSelect, onVideoError, rename, remove, 
   </article>;
 }
 
-function Monitor({ sources, models, selection, select, api, canWrite, refresh, refreshModels, notify, onError }) {
+function Monitor({ sources, models, selection, select, api, canWrite, refresh, refreshModels, notice, notify, onError }) {
   const [layout, setLayout] = useState("grid");
   const [sourceMode, setSourceMode] = useState("rtsp");
-  const [rtspMode, setRtspMode] = useState("registered");
+  const [rtspMode, setRtspMode] = useState("onvif");
+  const [onvifProfiles, setOnvifProfiles] = useState([]);
   const [addFeedback, setAddFeedback] = useState(null);
   const [settings, setSettings] = useState(initialSettings);
   const [attachedBehavior, setAttachedBehavior] = useState(null);
@@ -355,7 +356,7 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
   async function add(event) {
     event.preventDefault();
     const form = event.currentTarget;
-    const { name, sample, video, url, device, ip, port, path, camera_username, camera_password } =
+    const { name, video, url, device, ip, port, path, camera_username, camera_password, profile } =
       Object.fromEntries(new FormData(form));
     setPending(true);
     setAddFeedback(null);
@@ -364,7 +365,21 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
         await addWebcam(device);
       } else {
         let source;
-        if (sourceMode === "rtsp" && rtspMode === "direct") {
+        if (sourceMode === "rtsp" && rtspMode === "onvif") {
+          if (!window.isSecureContext) throw new Error("카메라 계정 입력에는 로컬 접속 또는 HTTPS가 필요합니다.");
+          const connection = { ip: ip.trim(), port: port ? Number(port) : null,
+            camera_username: camera_username.trim(), camera_password };
+          if (!onvifProfiles.length) {
+            const { profiles } = await api("/cameras/onvif/discover", connection);
+            setOnvifProfiles(profiles);
+            setAddFeedback({ message: "ONVIF 조회 성공. 스트림을 선택해 실제 영상 연결을 확인하세요.", error: false });
+            return;
+          }
+          const selected = onvifProfiles[Number(profile)];
+          source = await api("/cameras/onvif", { ...connection, service: selected.service, token: selected.token,
+            name: name.trim() || "IP 카메라 " + ip.trim(), settings: newSourceSettings });
+          setOnvifProfiles([]);
+        } else if (sourceMode === "rtsp" && rtspMode === "direct") {
           if (camera_password && !window.isSecureContext) {
             throw new Error("카메라 계정 입력에는 로컬 접속 또는 HTTPS가 필요합니다.");
           }
@@ -379,10 +394,8 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
           const host = address.startsWith("rtsp://") ? new URL(address).hostname : address;
           source = await api("/cameras/rtsp", { name: name.trim() || "IP 카메라 " + host,
             url: address, settings: newSourceSettings });
-        } else if (sourceMode === "upload") {
-          source = await api("/cameras/upload?" + new URLSearchParams({ name, filename: video.name, ...newSourceSettings }), video);
         } else {
-          source = await api("/cameras", { name, sample, settings: newSourceSettings });
+          source = await api("/cameras/upload?" + new URLSearchParams({ name, filename: video.name, ...newSourceSettings }), video);
         }
         form.reset();
         await refresh();
@@ -427,13 +440,14 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
     } catch (error) { onError(error); }
     finally { input.value = ""; setPending(false); }
   }
-  return <div className="workspace">
+  return <div className="workspace monitor-workspace">
     <section className="panel viewer">
       <div className="section-heading"><h2>영상 소스</h2>
         <div className="switch layout-buttons" aria-label="영상 배치">
           <button aria-pressed={layout === "grid"} onClick={() => setLayout("grid")}>바둑판 정렬</button>
           <button aria-pressed={layout === "cascade"} onClick={() => setLayout("cascade")}>계단식 정렬</button>
           <button aria-pressed={layout === "focus"} disabled={!chosen} onClick={() => setLayout("focus")}>집중 보기</button>
+          {canWrite && <a className="viewer-setup-link" href="#source-setup">소스 추가</a>}
         </div>
       </div>
       <div className={"source-grid" + (cascade ? " cascade" : layout === "focus" ? " focus" : "")}>
@@ -455,29 +469,34 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
           onClick={() => select(source.id)}>{source.name}</button>)}
       </div>}
     </section>
-    <aside className="controls">
-      {canWrite && <>
+    {canWrite && <aside className="controls monitor-setup" id="source-setup" aria-label="영상 등록과 모델 설정">
         <section className="panel">
           <h2>영상 소스 추가</h2>
           <div className="switch source-modes" aria-label="영상 등록 방식">
-            {[["rtsp", "IP 카메라 (RTSP)"], ["webcam", "웹캠 추가"], ["upload", "영상으로 CCTV 테스트"], ["sample", "기본 샘플"]].map(([mode, label]) =>
-              <button key={mode} type="button" aria-pressed={sourceMode === mode} disabled={pending} onClick={() => setSourceMode(mode)}>{label}</button>)}
+            {[["rtsp", "IP 카메라"], ["webcam", "웹캠"], ["upload", "영상 파일"]].map(([mode, label]) =>
+              <button key={mode} type="button" aria-pressed={sourceMode === mode} disabled={pending} onClick={() => {
+                setSourceMode(mode); setOnvifProfiles([]); setAddFeedback(null);
+              }}>{label}</button>)}
           </div>
-          <form key={sourceMode} onSubmit={add}>
+          <form key={sourceMode + ":" + rtspMode} onSubmit={add} onChange={(event) => {
+            if (rtspMode === "onvif" && ["ip", "port", "camera_username", "camera_password"].includes(event.target.name)) {
+              setOnvifProfiles([]); setAddFeedback(null);
+            }
+          }}>
             {sourceMode === "upload" && <>
               <label htmlFor="video-file">MP4 영상 · 최대 256 MiB</label>
               <input id="video-file" name="video" type="file" accept=".mp4,video/mp4" required />
             </>}
-            {sourceMode === "sample" && <>
-              <label htmlFor="sample">샘플 영상</label>
-              <select id="sample" name="sample"><option value="demo-1.mp4">샘플 영상 1</option><option value="demo-2.mp4">샘플 영상 2</option></select>
-            </>}
             {sourceMode === "rtsp" && <>
-              <div className="switch" aria-label="IP 카메라 등록 방식">
-                <button type="button" aria-pressed={rtspMode === "registered"} disabled={pending}
-                  onClick={() => setRtspMode("registered")}>등록된 주소</button>
-                <button type="button" aria-pressed={rtspMode === "direct"} disabled={pending}
-                  onClick={() => setRtspMode("direct")}>새 카메라 직접 추가</button>
+              <div className="rtsp-modes" role="group" aria-label="IP 카메라 등록 방식">
+                {[["onvif", "ONVIF로 자동 찾기", "IP와 계정으로 스트림 검색"],
+                  ["direct", "RTSP 직접 입력", "포트와 스트림 경로 지정"],
+                  ["registered", "등록된 주소", "서버에 저장된 카메라 주소 사용"]].map(([mode, label, description]) =>
+                  <button key={mode} type="button" aria-pressed={rtspMode === mode} disabled={pending} onClick={() => {
+                    setRtspMode(mode); setOnvifProfiles([]); setAddFeedback(null);
+                  }}>
+                    <span>{label}</span><small>{description}</small>
+                  </button>)}
               </div>
               {rtspMode === "registered" ? <>
                 <label htmlFor="rtsp-url">카메라 IP 또는 RTSP 주소</label>
@@ -486,17 +505,36 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
                 <p className="muted">서버에서 승인한 스트림이 하나면 IP만 입력합니다.</p>
               </> : <>
                 <label htmlFor="camera-ip">카메라 IP</label>
-                <input id="camera-ip" name="ip" maxLength={45} required autoComplete="off"
+                <input id="camera-ip" name="ip" maxLength={45} required autoComplete="off" disabled={pending}
                   spellCheck={false} placeholder="예: 172.30.1.61" />
-                <label htmlFor="camera-port">RTSP 포트</label>
-                <input id="camera-port" name="port" type="number" min={1} max={65535} defaultValue={554} required />
-                <label htmlFor="camera-path">스트림 경로</label>
-                <input id="camera-path" name="path" maxLength={512} defaultValue="/stream1" required />
+                {rtspMode === "direct" && <>
+                  <label htmlFor="camera-port">RTSP 포트</label>
+                  <input id="camera-port" name="port" type="number" min={1} max={65535} defaultValue={554} required />
+                  <label htmlFor="camera-path">스트림 경로</label>
+                  <input id="camera-path" name="path" maxLength={512} defaultValue="/stream1" required />
+                </>}
                 <label htmlFor="camera-username">카메라 계정 아이디</label>
-                <input id="camera-username" name="camera_username" maxLength={128} autoComplete="off" />
+                <input id="camera-username" name="camera_username" maxLength={128} autoComplete="off"
+                  required={rtspMode === "onvif"} disabled={pending} />
                 <label htmlFor="camera-password">카메라 계정 비밀번호</label>
-                <input id="camera-password" name="camera_password" type="password" maxLength={256} autoComplete="new-password" />
-                <p className="muted">허용된 카메라 네트워크에서 추가할 수 있습니다. 인증을 쓰지 않는 카메라는 두 계정 칸을 비워 둡니다.</p>
+                <input id="camera-password" name="camera_password" type="password" maxLength={256} autoComplete="new-password"
+                  required={rtspMode === "onvif"} disabled={pending} />
+                {rtspMode === "onvif" ? <>
+                  <details className="onvif-advanced">
+                    <summary>고급 설정</summary>
+                    <label htmlFor="onvif-port">ONVIF 서비스 포트</label>
+                    <input id="onvif-port" name="port" type="number" min={1} max={65535}
+                      placeholder="자동" disabled={pending} />
+                  </details>
+                  {onvifProfiles.length > 0 && <>
+                    <label htmlFor="onvif-profile">영상 스트림</label>
+                    <select id="onvif-profile" name="profile" disabled={pending}>
+                      {onvifProfiles.map((stream, index) => <option key={stream.service + ":" + stream.token} value={index}>
+                        {stream.name}{stream.width && stream.height ? " · " + stream.width + "×" + stream.height : ""}
+                      </option>)}
+                    </select>
+                  </>}
+                </> : <p className="muted">인증을 쓰지 않는 카메라는 두 계정 칸을 비워 둡니다.</p>}
               </>}
             </>}
             {sourceMode === "webcam" ? <>
@@ -514,7 +552,9 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
                 required={sourceMode !== "rtsp"} />
             </>}
             <button className="primary" disabled={pending}>{pending ? "처리 중…" :
-              sourceMode === "webcam" ? "웹캠 연결" : sourceMode === "rtsp" ? "CCTV 연결" : "영상 등록 및 테스트"}</button>
+              sourceMode === "webcam" ? "웹캠 연결" : sourceMode === "rtsp"
+                ? (rtspMode === "onvif" ? (onvifProfiles.length ? "영상 확인 및 등록" : "스트림 찾기") : "CCTV 연결")
+                : "영상 등록 및 테스트"}</button>
             {addFeedback && <p className={addFeedback.error ? "form-error" : "muted"}
               role={addFeedback.error ? "alert" : "status"}>{addFeedback.message}</p>}
           </form>
@@ -522,9 +562,11 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
         <AnalysisSettings {...{ settings, setSettings, models, chosen, pending, attachedBehavior }} apply={analyze}
           attachBehavior={canWrite ? (event) => attachModel(event, "behavior") : null}
           attachPose={canWrite ? (event) => attachModel(event, "pose") : null} />
-        <DisplaySettings {...{ display, setDisplay }} />
-      </>}
+    </aside>}
+    <aside className="monitor-inspector" aria-label="표시 옵션과 분석 통계">
+      {canWrite && <DisplaySettings {...{ display, setDisplay }} />}
       <AnalysisStats {...{ sources, snapshots }} />
+      <p className="monitor-notice" role="status">{notice}</p>
     </aside>
   </div>;
 }
@@ -831,12 +873,12 @@ function Dashboard({ user, logout }) {
         <div className="panel metric"><span>최근 실행의 감지 사건</span><strong>{sources.reduce((total, source) => total + source.event_count, 0)}</strong></div>
       </div>
       <div hidden={tab !== "monitor"}>
-        <Monitor {...{ sources, models, selection, api, canWrite, refresh, onError }} select={setSelection} notify={setNotice}
+        <Monitor {...{ sources, models, selection, api, canWrite, refresh, notice, onError }} select={setSelection} notify={setNotice}
           refreshModels={async () => setModels(await api("/models"))} />
       </div>
       {tab === "records" && <Records {...{ sources, api, revision, canWrite, onError, refresh }} notify={setNotice} openStorage={() => setTab("storage")} />}
       {tab === "storage" && <Storage {...{ api, revision, canWrite, onError, refresh }} notify={setNotice} />}
-      <p id="status" role="status">{notice}</p>
+      {tab !== "monitor" && <p id="status" role="status">{notice}</p>}
     </main>
   </>;
 }

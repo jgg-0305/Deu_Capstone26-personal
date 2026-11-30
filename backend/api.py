@@ -33,11 +33,12 @@ from backend.behavior_upload import (
 from backend.db import DatabaseConfigurationError, connect
 from backend import kakao_notify
 from backend.kakao_images import IMAGE_BASE64_LIMIT, decode_jpeg, valid_signature
-from backend.live import BOUNDARY, frames, registered_camera_url
+from backend.live import BOUNDARY, frames, registered_camera_url, require_rtsp_user
+from backend.onvif import MEDIA, MEDIA2, camera_stream
 from backend.passwords import hasher, test_admin_enabled, verify_password
 from backend.auxiliary_models import BAG_MODEL_PATH, article_model_path
 from backend.pose_upload import pose_artifacts, register_pose_upload, uploaded_pose_path
-from backend.rtsp_registration import encrypt_camera_login, prepare_camera, resolve_source
+from backend.rtsp_registration import encrypt_camera_login, prepare_camera, require_camera_address, resolve_source
 from backend.samples import MAX_CLIP_BYTES, MAX_VIDEO_BYTES, ROOT, UPLOAD_DIR, asset_path, source_path
 from backend.storage import cleanup_camera, inventory, managed_path, prepare_purge
 
@@ -286,6 +287,20 @@ class DirectRtspInput(Input):
     path: str = Field(default="/stream1", min_length=1, max_length=512, pattern=r"^/")
     camera_username: str | None = Field(default=None, min_length=1, max_length=128)
     camera_password: SecretStr | None = Field(default=None, min_length=1, max_length=256)
+    settings: AnalysisInput = Field(default_factory=AnalysisInput)
+
+
+class OnvifInput(Input):
+    ip: str = Field(min_length=1, max_length=45)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    camera_username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    camera_password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class OnvifRegisterInput(OnvifInput):
+    name: ShortText
+    service: Literal["media", "media2"]
+    token: str = Field(min_length=1, max_length=256)
     settings: AnalysisInput = Field(default_factory=AnalysisInput)
 
 
@@ -750,6 +765,14 @@ def register_rtsp_camera(db, user_id, name, url, settings, registration=None):
         raise HTTPException(409, "같은 이름으로 등록된 영상 소스가 있습니다.") from None
 
 
+def require_secure_camera_request(request):
+    loopback = {"127.0.0.1", "::1"}
+    local_request = (request.url.hostname in loopback | {"localhost"}
+                     and request.client is not None and request.client.host in loopback)
+    if request.url.scheme != "https" and not local_request:
+        raise HTTPException(403, "카메라 계정 입력에는 로컬 접속 또는 HTTPS가 필요합니다.")
+
+
 @app.post("/api/v1/cameras/rtsp/direct", status_code=201)
 def create_direct_rtsp_camera(data: DirectRtspInput, request: Request, user: Owner, db: Db):
     url = prepare_camera(user["username"], data.ip, data.port, data.path)
@@ -757,11 +780,27 @@ def create_direct_rtsp_camera(data: DirectRtspInput, request: Request, user: Own
     password = data.camera_password.get_secret_value() if data.camera_password else ""
     if bool(login) != bool(password):
         raise HTTPException(422, "카메라 계정 아이디와 비밀번호를 함께 입력하세요.")
-    loopback = {"127.0.0.1", "::1"}
-    local_request = (request.url.hostname in loopback | {"localhost"}
-                     and request.client is not None and request.client.host in loopback)
-    if login and request.url.scheme != "https" and not local_request:
-        raise HTTPException(403, "카메라 계정 입력에는 로컬 접속 또는 HTTPS가 필요합니다.")
+    if login:
+        require_secure_camera_request(request)
+    return register_rtsp_camera(db, user["id"], data.name, url, data.settings, (login, password))
+
+
+def onvif_credentials(data, request, user):
+    require_secure_camera_request(request)
+    require_rtsp_user(user["username"])
+    return (require_camera_address(data.ip), data.port, data.camera_username, data.camera_password.get_secret_value())
+
+
+@app.post("/api/v1/cameras/onvif/discover")
+def discover_onvif_camera(data: OnvifInput, request: Request, user: Owner):
+    return {"profiles": camera_stream(*onvif_credentials(data, request, user))}
+
+
+@app.post("/api/v1/cameras/onvif", status_code=201)
+def create_onvif_camera(data: OnvifRegisterInput, request: Request, user: Owner, db: Db):
+    address, port, login, password = onvif_credentials(data, request, user)
+    service = MEDIA2 if data.service == "media2" else MEDIA
+    url = camera_stream(address, port, login, password, (service, data.token))
     return register_rtsp_camera(db, user["id"], data.name, url, data.settings, (login, password))
 
 

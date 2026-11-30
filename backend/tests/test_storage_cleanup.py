@@ -162,12 +162,39 @@ class StorageCleanupTests(unittest.TestCase):
                   "CCTV_DEFAULT_BEHAVIOR_MODEL": "behavior", "CCTV_RETIRED_MODELS": ""}
         payload = {"name": "테스트 IP 카메라", "ip": "172.30.1.61",
                    "camera_username": "camera@local", "camera_password": "only#camera"}
+        discovery_input = {key: value for key, value in payload.items() if key != "name"}
+        onvif_profile = {"service": "media", "token": "first", "name": "주 스트림", "width": "1920", "height": "1080"}
         url = "/api/v1/cameras/rtsp/direct"
         with patch.dict(os.environ, values):
             for blocked in ({"ip": "127.0.0.1"}, {"ip": "172.30.2.61"}, {"port": 5432}):
                 self.assertEqual(self.client.post(url, json=payload | blocked).status_code, 403)
             self.assertEqual(self.client.post(url, json=payload).status_code, 403)
             self.client.base_url = URL("https://testserver")
+            with patch("backend.onvif.discover", return_value=[onvif_profile]) as find:
+                discovery = "/api/v1/cameras/onvif/discover"
+                self.assertEqual(self.client.post(discovery, json=discovery_input | {"ip": "127.0.0.1"}).status_code, 403)
+                find.assert_not_called()
+                response = self.client.post(discovery, json=discovery_input)
+                self.assertEqual(response.json(), {"profiles": [onvif_profile]})
+            onvif = "/api/v1/cameras/onvif"
+            selected = payload | {"service": "media", "token": "first"}
+            with patch("backend.onvif.discover", return_value="rtsp://172.30.1.62:554/stream1"), \
+                    patch("backend.onvif.open_capture") as capture:
+                self.assertEqual(self.client.post(onvif, json=selected).status_code, 422)
+                capture.assert_not_called()
+            with patch("backend.onvif.discover", return_value="rtsp://172.30.1.61:554/live"), \
+                    patch("backend.onvif.open_capture") as capture:
+                capture.return_value.isOpened.return_value = True
+                capture.return_value.read.return_value = (False, None)
+                self.assertEqual(self.client.post(onvif, json=selected).status_code, 422)
+                capture.return_value.release.assert_called_once()
+                with self.db() as db:
+                    self.assertEqual(db.execute("SELECT count(*) AS count FROM cameras").fetchone()["count"], 0)
+                capture.return_value.read.return_value = (True, np.zeros((2, 2, 3), dtype=np.uint8))
+                created = self.client.post(onvif, json=selected | {"name": "ONVIF 테스트"})
+                self.assertEqual(created.status_code, 201, created.text)
+                self.assertNotIn(payload["camera_password"], created.text)
+                self.assertEqual(self.client.delete("/api/v1/cameras/" + created.json()["id"]).status_code, 204)
             response = self.client.post(url, json=payload)
             self.assertEqual(response.status_code, 201, response.text)
             camera_id = response.json()["id"]

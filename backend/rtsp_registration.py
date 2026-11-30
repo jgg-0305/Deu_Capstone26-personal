@@ -25,21 +25,33 @@ def camera_networks():
         raise HTTPException(503, "카메라 등록 네트워크를 사설 CIDR로 설정하세요.") from None
 
 
-def direct_url(public_url):
-    parts = urlsplit(public_url)
-    address = ip_address(parts.hostname)
+def require_camera_address(value):
+    try:
+        address = ip_address(value.strip())
+    except ValueError:
+        raise HTTPException(422, "카메라 IP 주소를 입력하세요.") from None
     networks = camera_networks()
     if not networks:
         raise HTTPException(503, "서버에 웹 카메라 등록 범위(CCTV_RTSP_NETWORKS)를 설정하세요.")
     if not any(address in net for net in networks):
         raise HTTPException(403, "웹 등록이 허용된 카메라 네트워크의 IP를 입력하세요.")
+    return address
+
+
+def camera_ports(variable, default):
     try:
-        ports = {int(port.strip()) for port in os.getenv("CCTV_RTSP_PORTS", "554").split(",")}
+        ports = tuple(dict.fromkeys(int(port.strip()) for port in os.getenv(variable, default).split(",")))
         if any(not 1 <= port <= 65535 for port in ports):
             raise ValueError
     except ValueError:
         raise HTTPException(503, "서버의 카메라 허용 포트 설정을 확인하세요.") from None
-    if parts.port not in ports:
+    return ports
+
+
+def direct_url(public_url):
+    parts = urlsplit(public_url)
+    require_camera_address(parts.hostname)
+    if parts.port not in camera_ports("CCTV_RTSP_PORTS", "554"):
         raise HTTPException(403, "서버에서 허용한 카메라 RTSP 포트를 사용하세요.")
     return parts
 
@@ -53,10 +65,7 @@ def cipher():
 
 def prepare_camera(username, address, port, path):
     require_rtsp_user(username)
-    try:
-        host = ip_address(address.strip())
-    except ValueError:
-        raise HTTPException(422, "카메라 IP 주소를 입력하세요.") from None
+    host = require_camera_address(address)
     display_host = f"[{host}]" if host.version == 6 else str(host)
     url = public_rtsp_url(f"rtsp://{display_host}:{port}{path}")
     direct_url(url)
@@ -74,7 +83,7 @@ def resolve_source(username, source):
     if source["rtsp_camera_id"] is None:
         return resolve_camera(username, public_url)
     require_rtsp_user(username)
-    parts = direct_url(public_url)
+    direct_url(public_url)
     token = source["rtsp_auth_token"]
     if token is None:
         return public_url
@@ -84,5 +93,10 @@ def resolve_source(username, source):
             raise ValueError
     except (InvalidToken, ValueError):
         raise HTTPException(503, "카메라 인증 정보를 읽을 수 없습니다. 서버 암호화 키를 확인하세요.") from None
+    return authenticated_url(public_url, login, password)
+
+
+def authenticated_url(public_url, login, password):
+    parts = urlsplit(public_url)
     auth = f"{quote(login, safe='')}:{quote(password, safe='')}"
     return urlunsplit(parts._replace(netloc=f"{auth}@{parts.netloc}"))

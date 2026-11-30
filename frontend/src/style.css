@@ -69,6 +69,33 @@ output { float: right; color: var(--accent); font-variant-numeric: tabular-nums;
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 285px); gap: 1rem; align-items: start; }
 .controls { display: grid; gap: .8rem; }
 .controls h2 + p { margin-top: .55rem; overflow-wrap: anywhere; }
+.monitor-workspace {
+  grid-template-columns: minmax(0, 1fr) minmax(205px, 245px);
+  grid-template-areas: "viewer inspector" "setup inspector";
+}
+.monitor-workspace .viewer { grid-area: viewer; }
+.monitor-setup {
+  grid-area: setup; min-width: 0; align-items: start; scroll-margin-top: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+}
+.monitor-inspector {
+  grid-area: inspector; position: sticky; top: 1rem; min-width: 0;
+  display: grid; gap: .8rem; max-height: calc(100dvh - 2rem); overflow-y: auto;
+}
+.monitor-inspector h2 + p { margin-top: .55rem; }
+.monitor-notice {
+  border: 1px solid var(--border); border-radius: 8px; padding: .7rem .85rem;
+  background: var(--panel); color: #f2c694; font-size: .85rem; overflow-wrap: anywhere;
+}
+.monitor-notice:empty { position: absolute; padding: 0; border: 0; }
+.viewer-setup-link { color: var(--accent); padding: .45rem .55rem; font-size: .82rem; }
+@media (min-width: 1220px) {
+  .monitor-workspace:has(.monitor-setup) {
+    grid-template-columns: minmax(0, 1fr) minmax(250px, 290px) minmax(205px, 245px);
+    grid-template-areas: "viewer setup inspector";
+  }
+  .viewer-setup-link { display: none; }
+}
 .source-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr)); gap: .8rem; }
 .source-grid.focus { grid-template-columns: 1fr; }
 .tile { container-type: inline-size; min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 9px; background: #111c21; }
@@ -105,7 +132,11 @@ video { display: block; width: 100%; max-height: 65vh; background: #0a1014; }
 #status { margin-top: .8rem; color: #f2c694; min-height: 1.5rem; overflow-wrap: anywhere; }
 @media (max-width: 800px) {
   .workspace, .records { grid-template-columns: 1fr; }
-  .controls { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+  .monitor-workspace { grid-template-areas: "inspector" "viewer" "setup"; }
+  .monitor-inspector {
+    position: static; max-height: none; overflow: visible;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  }
 }
 @media (max-width: 460px) {
   .topbar { gap: .65rem; }
@@ -116,10 +147,26 @@ video { display: block; width: 100%; max-height: 65vh; background: #0a1014; }
 
 .controls input[type=file] { min-width: 0; width: 100%; }
 .tile-footer { overflow-wrap: anywhere; }
-.layout-buttons, .source-modes, .cascade-picker { flex-wrap: wrap; }
+.layout-buttons, .cascade-picker { flex-wrap: wrap; }
 .source-modes, .cascade-picker { margin-top: .75rem; }
-.source-modes { display: grid; grid-template-columns: 1fr 1fr; }
+.source-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .source-modes button, .layout-buttons button, .live-actions button { font-size: .82rem; padding: .45rem .55rem; }
+.source-modes button { padding-inline: .3rem; }
+.rtsp-modes { display: grid; gap: .35rem; padding-bottom: .7rem; border-bottom: 1px solid var(--border); }
+.rtsp-modes button {
+  display: grid; grid-template-columns: .65rem minmax(0, 1fr); column-gap: .55rem; row-gap: .2rem;
+  text-align: left; padding: .55rem .65rem; font-size: .85rem;
+}
+.rtsp-modes button::before {
+  content: ""; align-self: center; grid-row: 1; width: .6rem; height: .6rem;
+  border: 1px solid var(--muted); border-radius: 50%;
+}
+.rtsp-modes button[aria-pressed="true"] { background: #193b31; }
+.rtsp-modes button[aria-pressed="true"]::before { background: var(--accent); border-color: var(--accent); }
+.rtsp-modes small { grid-column: 2; color: var(--muted); line-height: 1.35; overflow-wrap: anywhere; }
+.onvif-advanced summary { padding: .35rem 0; cursor: pointer; font-size: .84rem; }
+.onvif-advanced label { display: block; margin: .35rem 0; }
+.onvif-advanced input { width: 100%; }
 .controls form > input, .controls form > select { min-width: 0; }
 .live-feed { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #0a1014; }
 .live-actions { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 3rem; }
