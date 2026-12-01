@@ -39,20 +39,19 @@ def encode_clip(ffmpeg, frames, start, end):
 class LiveEventClips:
     """최근 영상만 메모리에 두고 사건이 생기면 앞뒤 구간을 별도 스레드에서 저장한다."""
 
-    def __init__(self, publish):
+    def __init__(self, publish, copy_clip=None):
         self.publish = publish
+        self.copy_clip = copy_clip
         self.ffmpeg = which("ffmpeg")
         self.frames = deque(maxlen=(PRE_MS + POST_MS) // FRAME_MS + 16)
         self.pending = []
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.slots = BoundedSemaphore(3)
-        if not self.ffmpeg:
+        if not self.ffmpeg and not self.copy_clip:
             print("사건 영상 저장에는 H.264 인코더가 포함된 FFmpeg가 필요합니다.", flush=True)
 
     def push(self, frame, timestamp):
-        if not self.ffmpeg:
-            return
-        if not self.frames or timestamp - self.frames[-1][0] >= FRAME_MS:
+        if self.ffmpeg and (not self.frames or timestamp - self.frames[-1][0] >= FRAME_MS):
             height, width = frame.shape[:2]
             scale = min(1, 640 / width, 480 / height)
             size = (max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2))
@@ -67,24 +66,32 @@ class LiveEventClips:
             self.submit(*self.pending.pop(0))
 
     def start(self, timestamp, event_ids):
-        if self.ffmpeg and event_ids and self.frames:
+        if event_ids and (self.copy_clip or self.frames):
             self.pending.append((timestamp, event_ids))
 
     def submit(self, timestamp, event_ids):
-        start = max(self.frames[0][0], timestamp - PRE_MS)
-        end = min(self.frames[-1][0], timestamp + POST_MS)
+        start = max(self.frames[0][0], timestamp - PRE_MS) if self.frames else timestamp
+        end = min(self.frames[-1][0], timestamp + POST_MS) if self.frames else timestamp
         frames = tuple((time, image) for time, image in self.frames if time <= end)
         if not self.slots.acquire(blocking=False):
             print("사건 클립 저장 대기열이 가득 찼습니다.", flush=True)
             return
-        self.executor.submit(self.save, frames, start, end, event_ids)
+        self.executor.submit(self.save, frames, start, end, event_ids, timestamp)
 
-    def save(self, frames, start, end, event_ids):
+    def save(self, frames, start, end, event_ids, timestamp):
         try:
-            clip = encode_clip(self.ffmpeg, frames, start, end)
+            copied = self.copy_clip(timestamp) if self.copy_clip else None
+            if copied is None:
+                if not self.ffmpeg or not frames:
+                    print("사건 원본 스트림과 대체 녹화 프레임을 사용할 수 없습니다.", flush=True)
+                    return
+                clip = encode_clip(self.ffmpeg, frames, start, end)
+                duration = ((end - start) // FRAME_MS + 1) * FRAME_MS
+            else:
+                clip, duration = copied
             for event_id in event_ids:
                 try:
-                    self.publish(event_id, clip, ((end - start) // FRAME_MS + 1) * FRAME_MS)
+                    self.publish(event_id, clip, duration)
                 except (RuntimeError, OSError) as error:
                     print(f"사건 클립 등록 실패: {type(error).__name__}", flush=True)
         except (OSError, subprocess.SubprocessError, ValueError) as error:

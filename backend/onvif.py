@@ -14,7 +14,8 @@ import requests
 from fastapi import HTTPException
 from requests.auth import HTTPDigestAuth
 
-from backend.live import open_capture, public_rtsp_url
+from backend.live import public_rtsp_url
+from backend.rtsp_shared import video_available
 from backend.rtsp_registration import authenticated_url, camera_ports, direct_url
 
 DEVICE = "http://www.onvif.org/ver10/device/wsdl"
@@ -170,18 +171,8 @@ def camera_stream(address, port, login, password, selection=None):
         public = public_rtsp_url(result)
         if direct_url(public).hostname != str(address):
             raise HTTPException(422, "ONVIF가 요청한 카메라와 다른 IP의 영상 주소를 반환했습니다.")
-        capture = None
-        try:
-            capture = open_capture(authenticated_url(public, login, password))
-            if capture.isOpened():
-                ready, frame = capture.read()
-                if ready and frame is not None and frame.size:
-                    return public
-        except (OSError, RuntimeError):
-            pass
-        finally:
-            if capture is not None:
-                capture.release()
+        if video_available(authenticated_url(public, login, password)):
+            return public
         raise HTTPException(422, "ONVIF 경로를 찾았지만 RTSP 첫 프레임을 받지 못했습니다. 영상 계정과 스트림 상태를 확인하세요.")
     except OnvifError as error:
         raise HTTPException(422, str(error)) from None

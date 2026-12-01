@@ -102,7 +102,7 @@ class AnalysisRegressionTests(unittest.TestCase):
         points = np.ones((17, 3), dtype=np.float32)
 
         @contextmanager
-        def source(run, camera_id):
+        def source(run, camera_id, api, path, lease):
             run['total_frames'] = frames
             yield ((frame, i * 40) for i in range(frames))
 

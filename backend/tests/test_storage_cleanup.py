@@ -179,18 +179,16 @@ class StorageCleanupTests(unittest.TestCase):
             onvif = "/api/v1/cameras/onvif"
             selected = payload | {"service": "media", "token": "first"}
             with patch("backend.onvif.discover", return_value="rtsp://172.30.1.62:554/stream1"), \
-                    patch("backend.onvif.open_capture") as capture:
+                    patch("backend.onvif.video_available") as probe:
                 self.assertEqual(self.client.post(onvif, json=selected).status_code, 422)
-                capture.assert_not_called()
+                probe.assert_not_called()
             with patch("backend.onvif.discover", return_value="rtsp://172.30.1.61:554/live"), \
-                    patch("backend.onvif.open_capture") as capture:
-                capture.return_value.isOpened.return_value = True
-                capture.return_value.read.return_value = (False, None)
+                    patch("backend.onvif.video_available") as probe:
+                probe.return_value = False
                 self.assertEqual(self.client.post(onvif, json=selected).status_code, 422)
-                capture.return_value.release.assert_called_once()
                 with self.db() as db:
                     self.assertEqual(db.execute("SELECT count(*) AS count FROM cameras").fetchone()["count"], 0)
-                capture.return_value.read.return_value = (True, np.zeros((2, 2, 3), dtype=np.uint8))
+                probe.return_value = True
                 created = self.client.post(onvif, json=selected | {"name": "ONVIF 테스트"})
                 self.assertEqual(created.status_code, 201, created.text)
                 self.assertNotIn(payload["camera_password"], created.text)
@@ -216,7 +214,21 @@ class StorageCleanupTests(unittest.TestCase):
                 "worker_id": "test-worker", "models": models, "rule_version": "stand-pos-v1",
             })
             self.assertEqual(run.status_code, 201, run.text)
-            self.assertEqual(run.json()["rtsp_url"], "rtsp://camera%40local:only%23camera@172.30.1.61:554/stream1")
+            self.assertTrue(run.json()["shared_rtsp"])
+            self.assertNotIn("rtsp_url", run.json())
+            run_id = run.json()["id"]
+            frames_path = f"/internal/v1/runs/{run_id}/frames"
+            self.assertEqual(self.client.get(frames_path, headers={"X-CCTV-Lease": run.json()["lease_token"]}).status_code, 401)
+            lease_headers = headers | {"X-CCTV-Lease": run.json()["lease_token"]}
+            with patch("backend.api.analysis_frames", return_value=iter((b"shared-frame",))) as reader:
+                result = self.client.get(frames_path, headers=lease_headers)
+                self.assertEqual(result.content, b"shared-frame")
+                reader.assert_called_once_with("rtsp://camera%40local:only%23camera@172.30.1.61:554/stream1")
+            clip_path = f"/internal/v1/runs/{run_id}/recording?event_ms=20000"
+            with patch("backend.api.sources.recording", return_value=(b"clip", 1000)) as recording:
+                self.assertEqual(self.client.get(clip_path, headers=lease_headers).content, b"clip")
+                recording.assert_called_once_with(
+                    "rtsp://camera%40local:only%23camera@172.30.1.61:554/stream1", 20000, 25000)
             self.assertNotIn(payload["camera_password"], self.client.get("/api/v1/cameras").text)
             self.assertEqual(self.client.delete(f"/api/v1/cameras/{camera_id}").status_code, 204)
             with self.db() as db:

@@ -45,7 +45,7 @@ def main():
     def start(*command):
         return subprocess.Popen([sys.executable, "-m", *command], cwd=ROOT, env=env)
 
-    api = start("uvicorn", "backend.api:app", "--host", "127.0.0.1", "--port", str(args.port), "--no-access-log")
+    api = start("uvicorn", "backend.api:app", "--host", "127.0.0.1", "--port", str(args.port), "--workers", "1", "--no-access-log")
     worker = None
     notifier = None
     notifier_retry = 0.0

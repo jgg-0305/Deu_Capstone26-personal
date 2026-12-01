@@ -13,6 +13,9 @@ from urllib.parse import urlsplit, urlunsplit
 import anyio
 from fastapi import HTTPException
 
+from backend.rtsp_protocol import HEADER
+from backend.rtsp_shared import sources
+
 SLOTS = BoundedSemaphore(8)
 BOUNDARY = "cctv-frame"
 
@@ -86,65 +89,54 @@ def resolve_camera(username, public_url):
     return allowed[public_url]
 
 
-def open_capture(url):
-    import cv2
-
-    # RTSP 접속은 서버에서 지정한 TCP 전송으로 한정한다.
-    os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
-    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
-    params = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]
-    if hasattr(cv2, "CAP_PROP_N_THREADS"):
-        params.extend([cv2.CAP_PROP_N_THREADS, 1])
-    return cv2.VideoCapture(url, cv2.CAP_FFMPEG, params)
-
-
-def read_jpeg(capture, last_frame):
-    import cv2
-
-    while True:
-        ready, frame = capture.read()
-        if not ready:
-            return None
-        if monotonic() - last_frame >= 0.1:
-            break
-    height, width = frame.shape[:2]
-    scale = min(1, 960 / width, 540 / height)
-    if scale < 1:
-        frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
-                           interpolation=cv2.INTER_AREA)
-    ready, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
-    return data.tobytes() if ready else None
-
-
 async def frames(url, authorized):
-    # 동시 연결 수를 제한하고 화면을 닫으면 카메라 연결을 해제한다.
+    # 브라우저 쪽 동시 보기 한도를 유지하고, 원본 JPEG는 같은 프레임에서 재사용한다.
     if not SLOTS.acquire(blocking=False):
         return
-    capture = None
+    source = None
     try:
         with anyio.CancelScope(shield=True):
-            capture = await anyio.to_thread.run_sync(open_capture, url)
-        last_frame = 0
-        checked = monotonic()
-        while capture.isOpened():
-            await asyncio.sleep(0)
+            source = await anyio.to_thread.run_sync(sources.acquire, url)
+        checked = started = monotonic()
+        sequence = 0
+        while not source.stopped.is_set():
             if monotonic() - checked >= 10:
                 if not await anyio.to_thread.run_sync(authorized):
-                    break
+                    return
                 checked = monotonic()
-            data = await anyio.to_thread.run_sync(read_jpeg, capture, last_frame)
-            if data is None:
-                break
-            last_frame = monotonic()
-            yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(data)}\r\n\r\n"
-                   .encode("ascii") + data + b"\r\n")
-    except (ImportError, RuntimeError):
-        # 카메라 주소나 인증 정보가 담길 수 있는 예외는 응답에 노출하지 않는다.
-        return
+            frame = await anyio.to_thread.run_sync(source.next_frame, sequence, True)
+            if frame is None:
+                if sequence == 0 and monotonic() - started >= 12:
+                    return
+                continue
+            sequence = frame.sequence
+            data = await anyio.to_thread.run_sync(frame.jpeg)
+            if data:
+                yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(data)}\r\n\r\n"
+                       .encode("ascii") + data + b"\r\n")
+                await asyncio.sleep(.1)
     finally:
-        try:
-            if capture is not None:
-                with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(capture.release)
-        finally:
-            SLOTS.release()
+        if source is not None:
+            sources.release(source)
+        SLOTS.release()
+
+
+async def analysis_frames(url):
+    source = None
+    try:
+        with anyio.CancelScope(shield=True):
+            source = await anyio.to_thread.run_sync(sources.acquire, url)
+        sequence = 0
+        while not source.stopped.is_set():
+            frame = await anyio.to_thread.run_sync(source.next_frame, sequence)
+            if frame is None:
+                # 프레임이 들어오지 않아도 연결을 유지해 워커의 임대 갱신을 기다린다.
+                yield HEADER.pack(0, 0, 0., 0, 0)
+                continue
+            sequence = frame.sequence
+            data = await anyio.to_thread.run_sync(frame.raw)
+            yield HEADER.pack(len(data), frame.generation, frame.pts, frame.image.width, frame.image.height)
+            yield data
+    finally:
+        if source is not None:
+            sources.release(source)

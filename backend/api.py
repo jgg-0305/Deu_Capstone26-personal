@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlsplit
 from uuid import UUID, uuid4
 
 import anyio
+from av import FFmpegError
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -33,7 +34,8 @@ from backend.behavior_upload import (
 from backend.db import DatabaseConfigurationError, connect
 from backend import kakao_notify
 from backend.kakao_images import IMAGE_BASE64_LIMIT, decode_jpeg, valid_signature
-from backend.live import BOUNDARY, frames, registered_camera_url, require_rtsp_user
+from backend.live import BOUNDARY, analysis_frames, frames, registered_camera_url, require_rtsp_user
+from backend.rtsp_shared import sources
 from backend.onvif import MEDIA, MEDIA2, camera_stream
 from backend.passwords import hasher, test_admin_enabled, verify_password
 from backend.auxiliary_models import BAG_MODEL_PATH, article_model_path
@@ -56,7 +58,10 @@ def resume_rtsp_on_startup():
 @asynccontextmanager
 async def lifespan(_app):
     await anyio.to_thread.run_sync(resume_rtsp_on_startup)
-    yield
+    try:
+        yield
+    finally:
+        await anyio.to_thread.run_sync(sources.close)
 
 
 app = FastAPI(title="CCTV API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -941,7 +946,12 @@ def camera_live(camera_id: UUID, user: Owner, db: Db,
         try:
             with connect() as connection:
                 current = lookup_user(connection, digest)
-            return current["role"] == "owner"
+                if current["role"] != "owner" or current["id"] != user["id"]:
+                    return False
+                return connection.execute("""
+                    SELECT 1 FROM cameras WHERE id = %s AND owner_id = %s
+                      AND is_enabled AND deleted_at IS NULL
+                """, (camera_id, current["id"])).fetchone() is not None
         except (HTTPException, Error, DatabaseConfigurationError):
             return False
 
@@ -1482,7 +1492,7 @@ def start_run(data: RunInput, authorized: Worker, db: Db):
     if data.job_id is not None:
         db.execute("UPDATE analysis_jobs SET run_id = %s WHERE id = %s", (run["id"], data.job_id))
     return {**run, "source_type": source["source_type"],
-            "source_storage_key": source["source_storage_key"], "rtsp_url": url}
+            "source_storage_key": source["source_storage_key"], "shared_rtsp": url is not None}
 
 
 def lock_run(db, run_id, lease_token, *, active=True):
@@ -1497,6 +1507,48 @@ def lock_run(db, run_id, lease_token, *, active=True):
     if active and (row["status"] != "running" or not row["lease_valid"]):
         raise HTTPException(409, "Run lease is no longer active")
     return row
+
+
+def run_stream_url(db, run_id, lease, *, active=True):
+    run = lock_run(db, run_id, lease, active=active)
+    if run["source_type"] != "rtsp" or not run["lease_valid"] or run["status"] not in {
+        "running", "stopping", "stopped"
+    }:
+        raise HTTPException(409, "RTSP 분석 실행을 확인하세요.")
+    source = db.execute("""
+        SELECT c.source_uri, u.username, b.camera_id AS rtsp_camera_id, b.auth_token AS rtsp_auth_token
+        FROM cameras c JOIN users u ON u.id = c.owner_id
+        LEFT JOIN rtsp_camera_registrations b ON b.camera_id = c.id
+        WHERE c.id = %s AND c.is_enabled AND c.deleted_at IS NULL
+    """, (run["camera_id"],)).fetchone()
+    if source is None:
+        raise HTTPException(404, "RTSP 영상 소스를 찾을 수 없습니다.")
+    return resolve_source(source["username"], source)
+
+
+@app.get("/internal/v1/runs/{run_id}/frames")
+def shared_frames(run_id: UUID, authorized: Worker, db: Db,
+                  lease: Annotated[UUID, Header(alias="X-CCTV-Lease")]):
+    url = run_stream_url(db, run_id, lease)
+    return StreamingResponse(analysis_frames(url), media_type="application/octet-stream",
+                             headers={"X-Accel-Buffering": "no"})
+
+
+@app.get("/internal/v1/runs/{run_id}/recording")
+def shared_recording(run_id: UUID, authorized: Worker, db: Db,
+                     lease: Annotated[UUID, Header(alias="X-CCTV-Lease")],
+                     event_ms: Annotated[int, Query(ge=0)]):
+    url = run_stream_url(db, run_id, lease, active=False)
+    # MP4 작성 시간에는 실행 및 작업 상태를 갱신하는 트랜잭션을 잠그지 않는다.
+    db.commit()
+    try:
+        result = sources.recording(url, event_ms, event_ms + 5_000)
+    except (FFmpegError, ValueError, RuntimeError, OSError):
+        result = None
+    if result is None:
+        raise HTTPException(404, "이 사건의 원본 스트림 클립을 만들 수 없습니다.")
+    clip, duration = result
+    return Response(clip, media_type="video/mp4", headers={"X-CCTV-Clip-Duration": str(duration)})
 
 
 class SnapshotInput(Lease):

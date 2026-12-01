@@ -7,7 +7,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, Thread
-from queue import Empty, Full, Queue
+from queue import Empty, Queue
 from datetime import datetime, timezone
 from functools import lru_cache
 from importlib.metadata import version
@@ -24,15 +24,16 @@ import cv2
 import numpy as np
 import requests
 import torch
+from urllib3.exceptions import HTTPError
 
 from backend.analysis_media import frame_path
 from backend.behavior_upload import MODEL_DIR, UPLOAD_PREFIX, normalize_behavior_model
 from backend.auxiliary_models import BAG_MODEL_PATH, article_model_path
 from backend.event_clips import LiveEventClips
 from backend.kakao_images import IMAGE_LIMIT
-from backend.live import open_capture
+from backend.rtsp_protocol import HEADER, MAX_PIXELS
 from backend.pose_upload import uploaded_pose_path
-from backend.samples import ROOT, source_path
+from backend.samples import MAX_CLIP_BYTES, ROOT, source_path
 from core.detector import HumanDetector, ObjectDetector
 from core.article_tracking import ArticleDetector, ArticleSmokingGate, ArticleTracker, SmokingMotionEvidence, applicable_article_evidence
 from core.bag_transfer import BagDetector, BagTransferTracker
@@ -135,6 +136,22 @@ class WorkerClient:
             raise WorkerError(path, response.status_code)
         return response.json() if response.content else None
 
+    def copy_clip(self, path, lease, timestamp):
+        try:
+            with requests.get(
+                self.url + "/internal/v1" + path + "/recording", params={"event_ms": timestamp},
+                headers={"Authorization": f"Bearer {self.token}", "X-CCTV-Lease": lease},
+                timeout=(5, 12), allow_redirects=False,
+            ) as response:
+                if response.status_code == 200 and 12 <= len(response.content) <= MAX_CLIP_BYTES:
+                    duration = int(response.headers["X-CCTV-Clip-Duration"])
+                    if 0 < duration <= 16_000 and response.content[4:8] == b"ftyp":
+                        return response.content, duration
+        except (requests.RequestException, ValueError, KeyError):
+            pass
+        return None
+
+
     def upload_clip(self, path, lease, clip, duration):
         response = requests.post(
             self.url + "/internal/v1" + path, data=clip,
@@ -207,13 +224,13 @@ def verified_models(api, behavior_model, pose_model="human_pose"):
 
 
 @contextmanager
-def source_frames(run, camera_id):
+def source_frames(run, camera_id, api, path, lease):
     source_type = run["source_type"]
     if source_type == "webcam":
         yield webcam_frames(camera_id)
         return
     if source_type == "rtsp":
-        with rtsp_frames(run["rtsp_url"]) as frames:
+        with rtsp_frames(api, path, lease["lease_token"]) as frames:
             yield frames
         return
     capture = cv2.VideoCapture(str(source_path(run["source_storage_key"])))
@@ -276,53 +293,54 @@ class RtspMediaClock:
 
 
 @contextmanager
-def rtsp_frames(url):
-    # 짧은 부하는 몇 프레임 흡수하고, 오래된 프레임이 대기열에 쌓이지 않게 한다.
+def rtsp_frames(api, path, lease):
+    # API가 공유 수신한 BGR을 읽는다. 느린 추론 때문에 최신 프레임의 수신이 밀리지 않게 한다.
     latest = Queue(maxsize=6)
     stopped = Event()
-    started_at = time.monotonic()
 
     def read():
-        generation = 0
+        headers = {"Authorization": f"Bearer {api.token}", "X-CCTV-Lease": lease}
         while not stopped.is_set() and not STOP.is_set():
-            capture = None
             try:
-                generation += 1
-                capture = open_capture(url)
-                fps = capture.get(cv2.CAP_PROP_FPS)
-                clock = RtspMediaClock(fps)
-                max_age = min(1500., max(475., 4. * (clock.period or 0)))
-                while capture.isOpened() and not stopped.is_set() and not STOP.is_set():
-                    ok, frame = capture.read()
-                    if not ok:
-                        break
-                    received = (time.monotonic() - started_at) * 1000
-                    ticks = capture.get(cv2.CAP_PROP_PTS) if hasattr(cv2, "CAP_PROP_PTS") else math.nan
-                    pts = clock.timestamp(ticks, capture.get(cv2.CAP_PROP_POS_MSEC), received)
-                    item = (frame, pts, received, generation, max_age)
-                    try:
+                with requests.get(api.url + "/internal/v1" + path + "/frames", headers=headers,
+                                  stream=True, timeout=(5, 4), allow_redirects=False) as response:
+                    if response.status_code in (404, 409):
+                        stopped.set()
+                        return
+                    if response.status_code != 200:
+                        raise WorkerError(path + "/frames", response.status_code)
+                    while not stopped.is_set() and not STOP.is_set():
+                        header = response.raw.read(HEADER.size)
+                        if len(header) != HEADER.size:
+                            break
+                        size, generation, pts, width, height = HEADER.unpack(header)
+                        if not size:
+                            continue
+                        if size != width * height * 3 or size > MAX_PIXELS * 3 or not math.isfinite(pts):
+                            break
+                        data = response.raw.read(size)
+                        if len(data) != size:
+                            break
+                        frame = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+                        item = (frame, pts, time.monotonic(), generation)
+                        if latest.full():
+                            try:
+                                latest.get_nowait()
+                            except Empty:
+                                pass
                         latest.put_nowait(item)
-                    except Full:
-                        try:
-                            latest.get_nowait()
-                        except Empty:
-                            pass
-                        latest.put_nowait(item)
-            except (cv2.error, OSError, RuntimeError):
+            except (requests.RequestException, WorkerError, HTTPError, OSError):
                 pass
-            finally:
-                if capture is not None:
-                    capture.release()
-            stopped.wait(2)
+            stopped.wait(1)
 
     def consume():
         generation = None
         while not stopped.is_set() and not STOP.is_set():
             try:
-                frame, pts, received, current, max_age = latest.get(timeout=1)
-                while not latest.empty() and (time.monotonic() - started_at) * 1000 - received > max_age:
+                frame, pts, received, current = latest.get(timeout=1)
+                while not latest.empty() and time.monotonic() - received > .5:
                     try:
-                        frame, pts, received, current, max_age = latest.get_nowait()
+                        frame, pts, received, current = latest.get_nowait()
                     except Empty:
                         break
             except Empty:
@@ -504,8 +522,13 @@ def analyze(api, camera_id, threshold, job=None):
         if rtsp_source and isinstance(api, WorkerClient):
             publisher = LiveSnapshotPublisher(api)
         if not file_source and isinstance(api, WorkerClient):
-            recorder = LiveEventClips(lambda event_id, clip, duration: api.upload_clip(
-                f"{path}/events/{event_id}/clip", lease["lease_token"], clip, duration))
+            def publish_clip(event_id, clip, duration):
+                api.upload_clip(f"{path}/events/{event_id}/clip", lease["lease_token"], clip, duration)
+
+            def copy_clip(timestamp):
+                return api.copy_clip(path, lease["lease_token"], timestamp)
+
+            recorder = LiveEventClips(publish_clip, copy_clip=copy_clip if rtsp_source else None)
         extended_article_tracking = rtsp_source or pose_model == "human_pose_m"
         pocket_tracker = ArticleTracker(pocket_recovery=True, continuous_carry=extended_article_tracking,
                                         strict_concealment=pose_model == "human_pose_m", recover_compressed=rtsp_source)
@@ -570,7 +593,7 @@ def analyze(api, camera_id, threshold, job=None):
         episodes = EventEpisodes()
         last_heartbeat = started = time.monotonic()
         last_snapshot = 0
-        with source_frames(run, camera_id) as frames:
+        with source_frames(run, camera_id, api, path, lease) as frames:
             for frame, pts in frames:
                 if STOP.is_set():
                     status = "stopped"

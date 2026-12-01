@@ -3,4 +3,7 @@ uvicorn>=0.34,<1
 psycopg[binary]>=3.2,<4
 argon2-cffi>=23.1,<26
 cryptography>=44
+av>=14,<19
+Pillow>=10,<14
+numpy>=1.26,<3
 requests>=2.32,<3
