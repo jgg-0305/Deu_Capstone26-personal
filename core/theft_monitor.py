@@ -10,7 +10,8 @@
 구현(트랙별 상태 기계):
   - 손목 키포인트(좌 9 / 우 10)가 stand bbox 안에 들어오면 '물품 집음(took)'.
   - took 이후 손목이 pos bbox 안에 들어오면 '결제(paid)' → 도난 아님.
-  - took 이고 paid 가 아닌 채로 PAY_TIMEOUT 초 경과하거나 트랙이 사라지면 → 도난 확정(latched).
+  - took 이고 paid 가 아닌 채로 PAY_TIMEOUT 초가 지나면 도난 의심 상태를 유지한다.
+  - 추적 소실로도 상태를 확정할지는 호출자가 설정한다.
 
 stand/pos 영역은 정적이므로 마지막으로 검출된 박스를 캐시해 사용한다.
 """
@@ -32,8 +33,9 @@ def _point_in_box(x, y, box, margin=0.0):
 
 
 class TheftMonitor:
-    def __init__(self, pay_timeout=PAY_TIMEOUT_SEC):
+    def __init__(self, pay_timeout=PAY_TIMEOUT_SEC, *, confirm_on_loss=True):
         self.pay_timeout = pay_timeout
+        self.confirm_on_loss = confirm_on_loss
         self._stand_boxes = []      # 캐시된 가판대 영역
         self._pos_boxes = []        # 캐시된 결제기 영역
         self._state = {}            # 트랙별 가판대 접촉, 결제기 경유, 마지막 관측 상태
@@ -74,7 +76,7 @@ class TheftMonitor:
             present.add(tid)
             st = self._state.setdefault(tid, dict(
                 took=False, took_time=0.0, paid=False, take_cnt=0,
-                released=False, theft=False, last_seen=self._frame))
+                released=False, theft_since=None, last_seen=self._frame))
             st["last_seen"] = self._frame
 
             wrists = self._wrists(kpt_map.get(tid))
@@ -93,28 +95,36 @@ class TheftMonitor:
                 st["released"] = True
             if st["took"] and on_pos:
                 st["paid"] = True
-                st["theft"] = False
+                st["theft_since"] = None
 
             # 도난 확정: 집고(released) 미결제이며 결제 제한시간 경과
-            if (st["took"] and st["released"] and not st["paid"]
+            if (st["theft_since"] is None and st["took"] and st["released"] and not st["paid"]
                     and (now - st["took_time"] > self.pay_timeout)):
-                st["theft"] = True
+                st["theft_since"] = now
 
-        # 사라진 트랙: 집고 미결제면 도난 확정 후 잠시 유지
+        # 소실만으로 판정하지 않는 입력에서는 미확정 관측을 폐기한다.
         lost_events = {}
         for tid, st in list(self._state.items()):
             if tid not in present:
                 if self._frame - st["last_seen"] > LOST_FRAMES:
-                    if st["took"] and st["released"] and not st["paid"]:
-                        if include_lost and not st["theft"]:
+                    if not self.confirm_on_loss and st["theft_since"] is None and not st["paid"]:
+                        self._state.pop(tid)
+                        continue
+                    if st["theft_since"] is None and st["took"] and st["released"] and not st["paid"]:
+                        if include_lost:
                             lost_events[tid] = True
-                        st["theft"] = True
+                        st["theft_since"] = now
                     # 오래된 트랙 정리
                     if self._frame - st["last_seen"] > LOST_FRAMES * 20:
                         self._state.pop(tid, None)
 
         return {**lost_events, **{tid: True for tid, st in self._state.items()
-                                 if st["theft"] and tid in present}}
+                                 if st["theft_since"] is not None and tid in present}}
+
+    @property
+    def theft_episodes(self):
+        """추적이 잠시 끊겨도 같은 미결제 판정의 시작 시각을 유지한다."""
+        return {tid: st["theft_since"] for tid, st in self._state.items() if st["theft_since"] is not None}
 
     @property
     def has_regions(self) -> bool:

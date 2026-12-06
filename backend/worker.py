@@ -4,12 +4,13 @@
 
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from threading import Event, Thread
+from contextlib import ExitStack, contextmanager
+from threading import Condition, Event, Lock, Thread
 from queue import Empty, Queue
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib.metadata import version
 import hashlib
 import json
@@ -19,7 +20,9 @@ import platform
 import signal
 import time
 from uuid import UUID
+from weakref import WeakValueDictionary
 
+import av
 import cv2
 import numpy as np
 import requests
@@ -31,11 +34,16 @@ from backend.behavior_upload import MODEL_DIR, UPLOAD_PREFIX, normalize_behavior
 from backend.auxiliary_models import BAG_MODEL_PATH, article_model_path
 from backend.event_clips import LiveEventClips
 from backend.kakao_images import IMAGE_LIMIT
-from backend.rtsp_protocol import HEADER, MAX_PIXELS
+from backend.pose_batch import pose_batches
+from backend.rtsp_protocol import (ANALYSIS_FPS, HEADER, MAX_PIXELS, PLANAR_FORMAT, PLANAR_HEADER,
+                                   PLANAR_HEADER_NAME, planar_payload_size)
 from backend.pose_upload import uploaded_pose_path
 from backend.samples import MAX_CLIP_BYTES, ROOT, source_path
-from core.detector import HumanDetector, ObjectDetector
-from core.article_tracking import ArticleDetector, ArticleSmokingGate, ArticleTracker, SmokingMotionEvidence, applicable_article_evidence
+from core.detector import HumanDetector, ObjectDetector, enable_metal_pipeline
+from core.article_tracking import (
+    ArticleDetector, ArticleSmokingGate, ArticleTracker, RepeatedPocketMotion, SmokingMotionEvidence,
+    applicable_article_evidence, merge_article_views,
+)
 from core.bag_transfer import BagDetector, BagTransferTracker
 from core.kpt_behavior_classifier import TrackBehaviorBuffer
 from core.labels import label_en
@@ -44,10 +52,12 @@ from core.theft_monitor import TheftMonitor
 from core.tracker import HumanTracker
 from core.tracking_geometry import match_keypoints
 
-RULE_VERSION = "stand-pos-v1"
-ARTICLE_RULE_VERSION = "article-trajectory-v18"
+RULE_VERSION = "stand-pos-v2"
+ARTICLE_RULE_VERSION = "article-trajectory-v25"
 ARTICLE_ARBITRATION_THRESHOLD = 0.5
 STOP = Event()
+_metal_detectors = WeakValueDictionary()
+_metal_load_lock = Lock()
 
 
 class EventEpisodes:
@@ -56,19 +66,28 @@ class EventEpisodes:
     def __init__(self):
         self.previous = set()
         self.theft_seen = {}
+        self.theft_started = {}
         self.reported_bag = {}
+        self.reported_stand = {}
 
     def reset(self):
         self.previous.clear()
         self.theft_seen.clear()
+        self.theft_started.clear()
         self.reported_bag.clear()
+        self.reported_stand.clear()
 
-    def started(self, candidates, source_ms, bag_episodes=None):
+    def started(self, candidates, source_ms, bag_episodes=None, *, stand_episodes=None, repeated_pockets=()):
         bag_episodes = bag_episodes or {}
         self.reported_bag = {tid: episode for tid, episode in self.reported_bag.items()
                              if bag_episodes.get(tid) == episode}
+        stand_episodes = stand_episodes or {}
+        self.reported_stand = {tid: episode for tid, episode in self.reported_stand.items()
+                               if stand_episodes.get(tid) == episode}
         self.theft_seen = {tid: seen for tid, seen in self.theft_seen.items()
                            if 0 <= source_ms - seen[0] <= 1000}
+        self.theft_started = {tid: started for tid, started in self.theft_started.items()
+                              if 0 <= source_ms - started < 2000}
         starts = []
         for key in candidates:
             tid, kind, method = key
@@ -78,12 +97,23 @@ class EventEpisodes:
                 continue
             seen = self.theft_seen.get(tid)
             starts_episode = key not in self.previous and (seen is None or seen[1] == method)
-            bag_episode = bag_episodes.get(tid) if method == "rule" else None
-            if bag_episode is not None:
-                starts_episode &= self.reported_bag.get(tid) != bag_episode
-                self.reported_bag[tid] = bag_episode
+            if method == "model" and tid in repeated_pockets and tid not in self.theft_started:
+                starts_episode = True
+            if method == "rule":
+                if stand_episodes and candidates[key].get("rule_code") == "stand_pos":
+                    episode = stand_episodes.get(tid)
+                    reported = self.reported_stand
+                else:
+                    episode = bag_episodes.get(tid)
+                    reported = self.reported_bag
+                if episode is not None:
+                    if reported is self.reported_bag and tid not in self.theft_started:
+                        starts_episode = True
+                    starts_episode &= reported.get(tid) != episode
+                    reported[tid] = episode
             if starts_episode:
                 starts.append(key)
+                self.theft_started[tid] = source_ms
             self.theft_seen[tid] = (source_ms, method)
         self.previous = set(candidates)
         return starts
@@ -91,8 +121,31 @@ class EventEpisodes:
 
 def limit_cpu_threads(predictor):
     """YOLO 초기화가 덮어쓴 CPU 병렬도를 추론 시작 시 복원한다."""
-    if predictor.device.type == "cpu" and torch.get_num_threads() > 2:
+    if torch.get_num_threads() > 2:
         torch.set_num_threads(2)
+
+
+def load_yolo_detector(detector_type, path, artifact_id, *, metal, metal_fp16=False, **settings):
+    def create():
+        detector = detector_type(path, **settings)
+        detector.model.add_callback("on_predict_start", limit_cpu_threads)
+        if metal:
+            detector.device = "mps"
+            if metal_fp16:
+                detector.half = True
+            enable_metal_pipeline(detector.model)
+        return detector
+
+    if not metal:
+        return create()
+    # 같은 가중치와 설정의 검출기만 공유한다. 마지막 사용자가 놓으면 캐시에서도 빠진다.
+    key = (detector_type, path, artifact_id, metal_fp16, tuple(sorted(settings.items())))
+    with _metal_load_lock:
+        detector = _metal_detectors.get(key)
+        if detector is None:
+            detector = create()
+            _metal_detectors[key] = detector
+        return detector
 
 
 def encode_event_image(frame):
@@ -224,13 +277,13 @@ def verified_models(api, behavior_model, pose_model="human_pose"):
 
 
 @contextmanager
-def source_frames(run, camera_id, api, path, lease):
+def source_frames(run, camera_id, api, path, lease, *, keep_pending=None, frame_stats=None):
     source_type = run["source_type"]
     if source_type == "webcam":
         yield webcam_frames(camera_id)
         return
     if source_type == "rtsp":
-        with rtsp_frames(api, path, lease["lease_token"]) as frames:
+        with rtsp_frames(api, path, lease["lease_token"], keep_pending=keep_pending, frame_stats=frame_stats) as frames:
             yield frames
         return
     capture = cv2.VideoCapture(str(source_path(run["source_storage_key"])))
@@ -292,14 +345,76 @@ class RtspMediaClock:
         return self.last
 
 
+def decode_planar_frame(data, width, height):
+    colorspace, color_range = PLANAR_HEADER.unpack_from(data)
+    pixels = np.frombuffer(data, dtype=np.uint8, offset=PLANAR_HEADER.size).reshape(height * 3 // 2, width)
+    image = av.VideoFrame.from_ndarray(pixels, format=PLANAR_FORMAT)
+    image.colorspace, image.color_range = colorspace, color_range
+    return image.to_ndarray(format="bgr24")
+
+
+class RtspFrameBacklog:
+    def __init__(self, maxsize, interval):
+        self.maxsize = maxsize
+        self.interval = interval
+        self.pending = deque()
+        self.ready = Condition()
+        self.generation = None
+
+    def append(self, item, protection=None):
+        _, _, _, generation = item
+        overflow_pts = None
+        preserved_oldest = False
+        with self.ready:
+            replaced = 0
+            if generation != self.generation:
+                replaced = len(self.pending)
+                self.pending.clear()
+                self.generation = generation
+            if len(self.pending) == self.maxsize:
+                drop_index = 0
+                if protection is not None and protection[0] == generation:
+                    protected_until = protection[1]
+                    for index, (_, pts, arrived, _) in enumerate(self.pending):
+                        if pts > protected_until or item[2] - arrived > self.maxsize * self.interval:
+                            drop_index = index
+                            break
+                    else:
+                        if item[1] > protected_until:
+                            return replaced, item[1], True
+                preserved_oldest = drop_index != 0
+                overflow_pts = self.pending[drop_index][1]
+                del self.pending[drop_index]
+            self.pending.append(item)
+            self.ready.notify()
+        return replaced, overflow_pts, preserved_oldest
+
+    def pop(self, timeout=0):
+        with self.ready:
+            if not self.ready.wait_for(lambda: self.pending, timeout):
+                raise Empty
+            return self.pending.popleft()
+
+    def has_frames(self):
+        with self.ready:
+            return bool(self.pending)
+
+
 @contextmanager
-def rtsp_frames(api, path, lease):
-    # API가 공유 수신한 BGR을 읽는다. 느린 추론 때문에 최신 프레임의 수신이 밀리지 않게 한다.
-    latest = Queue(maxsize=6)
+def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
+    # 일시적인 추론 지연은 짧은 대기열로 흡수하고, 오래 밀리면 실시간으로 복귀한다.
+    max_wait = 1 / ANALYSIS_FPS
+    history_size = 5
+    latest = RtspFrameBacklog(history_size, max_wait)
+    protection = None
     stopped = Event()
+    stats = frame_stats if frame_stats is not None else {}
+    stats.update(received=0, received_bytes=0, planar_frames=0, overflow_dropped=0,
+                 stale_dropped=0, overflow_kept_oldest=0, replaced_connection=0)
 
     def read():
-        headers = {"Authorization": f"Bearer {api.token}", "X-CCTV-Lease": lease}
+        headers = {"Authorization": f"Bearer {api.token}", "X-CCTV-Lease": lease,
+                   PLANAR_HEADER_NAME: PLANAR_FORMAT}
         while not stopped.is_set() and not STOP.is_set():
             try:
                 with requests.get(api.url + "/internal/v1" + path + "/frames", headers=headers,
@@ -316,31 +431,55 @@ def rtsp_frames(api, path, lease):
                         size, generation, pts, width, height = HEADER.unpack(header)
                         if not size:
                             continue
-                        if size != width * height * 3 or size > MAX_PIXELS * 3 or not math.isfinite(pts):
+                        planar = size == planar_payload_size(width, height)
+                        if (not width or not height or width * height > MAX_PIXELS or not math.isfinite(pts)
+                                or (not planar and size != width * height * 3)):
                             break
                         data = response.raw.read(size)
                         if len(data) != size:
                             break
-                        frame = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+                        frame = ((data, width, height) if planar else
+                                 np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3))
                         item = (frame, pts, time.monotonic(), generation)
-                        if latest.full():
-                            try:
-                                latest.get_nowait()
-                            except Empty:
-                                pass
-                        latest.put_nowait(item)
+                        stats["received"] += 1
+                        stats["received_bytes"] += size
+                        stats["planar_frames"] += int(planar)
+                        replaced, overflow_pts, preserved_oldest = latest.append(item, protection)
+                        stats["replaced_connection"] += replaced
+                        stats["overflow_dropped"] += overflow_pts is not None
+                        stats["overflow_kept_oldest"] += preserved_oldest
             except (requests.RequestException, WorkerError, HTTPError, OSError):
                 pass
             stopped.wait(1)
 
     def consume():
+        nonlocal protection
         generation = None
+        last_pts = None
         while not stopped.is_set() and not STOP.is_set():
+            # The analysis thread owns the trackers. Publish an immutable source-time
+            # deadline for the receiver once the last delivered frame has been analyzed.
+            next_protection = None
+            if last_pts is not None and keep_pending is not None:
+                for step in range(history_size, 0, -1):
+                    when = last_pts + 1000 * max_wait * step
+                    if keep_pending(when / 1000):
+                        next_protection = (generation, when + 0.5 * 1000 * max_wait)
+                        break
+            protection = next_protection
             try:
-                frame, pts, received, current = latest.get(timeout=1)
-                while not latest.empty() and time.monotonic() - received > .5:
+                frame, pts, received, current = latest.pop(timeout=1)
+                while latest.has_frames():
+                    same_connection = current == generation
+                    transfer_pending = same_connection and keep_pending is not None and keep_pending(pts / 1000)
+                    # Give a running stream one more sample interval to absorb short inference bursts.
+                    wait_slots = history_size if transfer_pending else 3 if same_connection else 1
+                    age = time.monotonic() - received
+                    if age <= wait_slots * max_wait:
+                        break
                     try:
-                        frame, pts, received, current = latest.get_nowait()
+                        frame, pts, received, current = latest.pop()
+                        stats["stale_dropped"] += 1
                     except Empty:
                         break
             except Empty:
@@ -349,6 +488,9 @@ def rtsp_frames(api, path, lease):
             if generation is not None and current != generation:
                 yield None, pts
             generation = current
+            if isinstance(frame, tuple):
+                frame = decode_planar_frame(*frame)
+            last_pts = pts
             yield frame, pts
 
     reader = Thread(target=read, daemon=True)
@@ -499,6 +641,7 @@ def analyze(api, camera_id, threshold, job=None):
     frame_count = 0
     publisher = None
     recorder = None
+    pose_models = ExitStack()
     error_code = "model_load_failed"
     try:
         api.request("POST", path + "/snapshot", {**lease, "snapshot": {
@@ -507,18 +650,34 @@ def analyze(api, camera_id, threshold, job=None):
             "inference_count": 0, "pose_count": 0, "fps": 0,
             "updated_at_ms": round(time.time() * 1000),
         }})
-        pose = HumanDetector(paths["pose"], conf_threshold=settings["detection_confidence"],
-                             imgsz=settings["resolution"])
-        detector = ObjectDetector(paths["object"], conf_threshold=0.25, imgsz=settings["resolution"])
-        pose.model.add_callback("on_predict_start", limit_cpu_threads)
-        detector.model.add_callback("on_predict_start", limit_cpu_threads)
-        rgb = RgbBehaviorClassifier(paths["behavior"]) if behavior_model == "behavior_rgb" else None
-        article_detector = ArticleDetector(article_path) if article_path else None
         rtsp_source = run["source_type"] == "rtsp"
-        bag_detector = BagDetector(bag_path) if use_bag else None
+        metal_requested = rtsp_source and os.getenv("CCTV_RTSP_YOLO_DEVICE", "").strip().lower() == "mps"
+        metal = metal_requested and platform.system() == "Darwin" and torch.backends.mps.is_available()
+        if metal_requested and not metal:
+            print("Metal 추론을 사용할 수 없어 기존 YOLO 장치로 시작합니다.", flush=True)
+
+        pose_fp16 = metal and os.getenv("CCTV_RTSP_POSE_FP16") == "1"
+        create_pose = partial(load_yolo_detector, HumanDetector, paths["pose"], ids["pose"], metal=metal,
+                              metal_fp16=pose_fp16,
+                              conf_threshold=settings["detection_confidence"], imgsz=settings["resolution"])
+        batch_enabled = metal and os.getenv("CCTV_RTSP_POSE_BATCH") == "1"
+        pose_batch = (pose_models.enter_context(pose_batches.acquire(
+            ("mps", paths["pose"], ids["pose"], pose_fp16), create_pose))
+                      if batch_enabled else None)
+        pose = pose_batch.detector if pose_batch else create_pose()
+        detect_pose = pose.detect_live if metal else pose.detect
+        if pose_batch:
+            detect_pose = partial(pose_batch.detect, confidence=settings["detection_confidence"],
+                                  resolution=settings["resolution"])
+        detector = load_yolo_detector(ObjectDetector, paths["object"], ids["object"], metal=metal,
+                                      conf_threshold=.25, imgsz=settings["resolution"])
+        rgb = RgbBehaviorClassifier(paths["behavior"]) if behavior_model == "behavior_rgb" else None
+        article_detector = (load_yolo_detector(ArticleDetector, article_path, auxiliary_models["article"],
+                                               metal=metal) if article_path else None)
+        bag_detector = (load_yolo_detector(BagDetector, bag_path, auxiliary_models["bag"], metal=metal)
+                        if use_bag else None)
         bag_transfer = BagTransferTracker(recover_compressed=rtsp_source) if bag_detector else None
         bag_suspects = set()
-        article_tracker = ArticleTracker(strict_concealment=pose_model == "human_pose_m")
         if rtsp_source and isinstance(api, WorkerClient):
             publisher = LiveSnapshotPublisher(api)
         if not file_source and isinstance(api, WorkerClient):
@@ -530,9 +689,13 @@ def analyze(api, camera_id, threshold, job=None):
 
             recorder = LiveEventClips(publish_clip, copy_clip=copy_clip if rtsp_source else None)
         extended_article_tracking = rtsp_source or pose_model == "human_pose_m"
-        pocket_tracker = ArticleTracker(pocket_recovery=True, continuous_carry=extended_article_tracking,
-                                        strict_concealment=pose_model == "human_pose_m", recover_compressed=rtsp_source)
+        article_tracker = ArticleTracker(
+            pocket_recovery=True, continuous_carry=extended_article_tracking,
+            strict_concealment=pose_model == "human_pose_m", recover_compressed=rtsp_source,
+            include_conventional=True,
+        )
         smoking_motion = SmokingMotionEvidence() if rtsp_source else None
+        pocket_motion = RepeatedPocketMotion() if rtsp_source and article_detector else None
         article_suspects = set()
         smoking_gate = ArticleSmokingGate()
         deferred_smoking = set()
@@ -541,24 +704,37 @@ def analyze(api, camera_id, threshold, job=None):
             paths["behavior"], abn_conf_thr=threshold, max_missing=settings["max_age"],
             theft_confirmation_threshold=max(.90, threshold, settings["event_threshold"]),
             verify_live_vandalism=rtsp_source,
+            retry_missed_stride=rtsp_source and os.getenv("CCTV_RTSP_RETRY_BEHAVIOR") == "1",
+            fast_theft_confirmation=rtsp_source,
         )
         scene = None
         predictions = {}
         objects = []
         last_object_detection_pts = -math.inf
+        object_reference = None
+        frame_stats = {} if rtsp_source else None
         suspects = set()
         last_frame_pts = -math.inf
         pose_count = 0
         tracks, keypoints = [], {}
-        tracker = HumanTracker(max_age=settings["max_age"])
-        rule = TheftMonitor()
+        reuse_appearance = rtsp_source and pose.device == "mps"
+        tracker_options = {
+            "max_age": settings["max_age"],
+            "reuse_appearance": reuse_appearance,
+            "live_continuity": rtsp_source,
+            # 실시간 연결이 지속돼도 한 사람의 외형 비교 기록이 끝없이 늘지 않게 한다.
+            "max_appearance_samples": None if file_source else 256,
+        }
+        tracker = HumanTracker(**tracker_options)
+        rule = TheftMonitor(confirm_on_loss=not rtsp_source)
         if not pose.is_pose or detector.names != {0: "stand", 1: "pos"}:
             raise RuntimeError("등록된 모델의 분류 구성이 올바르지 않습니다.")
         error_code = "inference_failed"
         if rtsp_source:
             tracker.warmup_live()
             warmup = np.zeros((360, 640, 3), dtype=np.uint8)
-            pose.detect(warmup)
+            if not pose_batch:
+                pose.detect(warmup)
             detector.detect(warmup)
             if article_detector:
                 article_detector.warmup_live()
@@ -567,6 +743,7 @@ def analyze(api, camera_id, threshold, job=None):
 
         runtime = {"os": platform.system(), "arch": platform.machine(), "torch": str(torch.__version__),
                    "opencv": cv2.__version__, "ultralytics": version("ultralytics"),
+                   "pose_device": str(pose.device),
                    "pose_precision": "fp16" if pose.half else "fp32",
                    "article_precision": ("fp16" if extended_article_tracking and article_detector.device == 0
                                          else "fp32") if article_detector else None}
@@ -577,11 +754,14 @@ def analyze(api, camera_id, threshold, job=None):
                 "phase": "classifying" if classifier.inference_count else "collecting",
                 "pose_model": pose_model, "behavior_model": behavior_model,
                 "pose_count": pose_count, "inference_count": classifier.inference_count,
+                "pose_batch_sizes": pose_batch.statistics() if pose_batch else None,
                 "total_frames": run.get("total_frames", 0), "device": str(classifier.device),
                 "auxiliary_models": auxiliary_models,
                 "runtime": runtime,
                 "article_trace": article_trace,
                 "cpu_threads": torch.get_num_threads(),
+                "reused_appearance_count": tracker.reused_embeddings,
+                "rtsp_frame_stats": dict(frame_stats) if frame_stats is not None else None,
                 "source_fps": run.get("source_fps"),
                 "frame_duration_ms": round(1000 * settings["detection_interval"] / run["source_fps"], 3) if run.get("source_fps") else None,
                 "buffer_reset_count": behavior.reset_count if behavior else 0,
@@ -593,7 +773,14 @@ def analyze(api, camera_id, threshold, job=None):
         episodes = EventEpisodes()
         last_heartbeat = started = time.monotonic()
         last_snapshot = 0
-        with source_frames(run, camera_id, api, path, lease) as frames:
+
+        def keep_transfer_frame(seconds):
+            return (article_tracker.waiting_for_pocket_observation(seconds)
+                    or (bag_transfer is not None and bag_transfer.waiting_for_bag_observation(seconds))
+                    or (behavior is not None and behavior.waiting_for_theft_confirmation(seconds)))
+
+        frame_options = {"keep_pending": keep_transfer_frame, "frame_stats": frame_stats} if rtsp_source else {}
+        with source_frames(run, camera_id, api, path, lease, **frame_options) as frames:
             for frame, pts in frames:
                 if STOP.is_set():
                     status = "stopped"
@@ -606,14 +793,15 @@ def analyze(api, camera_id, threshold, job=None):
                     if pts is not None:
                         if recorder:
                             recorder.reset()
-                        tracker = HumanTracker(max_age=settings["max_age"], embedder=tracker.tracker.embedder)
+                        tracker = HumanTracker(embedder=tracker.tracker.embedder, **tracker_options)
                         if behavior:
                             behavior.reset()
                         if rgb:
                             rgb.features.clear()
-                        rule = TheftMonitor()
+                        rule = TheftMonitor(confirm_on_loss=False)
                         article_tracker.reset()
-                        pocket_tracker.reset()
+                        if pocket_motion:
+                            pocket_motion.reset()
                         if bag_transfer:
                             bag_transfer.reset()
                         bag_suspects.clear()
@@ -624,6 +812,7 @@ def analyze(api, camera_id, threshold, job=None):
                         deferred_smoking.clear()
                         tracks, keypoints, predictions, objects, suspects, scene = [], {}, {}, [], set(), None
                         last_object_detection_pts = -math.inf
+                        object_reference = None
                         episodes.reset()
                     reconnect = {**lease, "snapshot": {
                         **diagnostics(), "phase": "reconnecting", "people": [], "objects": [],
@@ -637,15 +826,22 @@ def analyze(api, camera_id, threshold, job=None):
                     continue
                 if recorder:
                     recorder.push(frame, round(pts))
+                repeated_pockets = set()
                 if frame_count % settings["detection_interval"] == 0:
-                    detections = pose.detect(frame)
+                    detections = detect_pose(frame)
                     pose_count += 1
-                    tracks = tracker.update(detections, frame)
+                    tracks = tracker.update(detections, frame, source_seconds=pts / 1000)
                     keypoints = match_keypoints(tracks, detections)
                     # 가판대와 결제기는 대체로 고정돼 있어 RTSP 관절·상품 분석과 따로 갱신한다.
-                    if not rtsp_source or pts - last_object_detection_pts >= 650:
-                        objects = detector.detect(frame)
-                        last_object_detection_pts = pts
+                    object_age = pts - last_object_detection_pts
+                    if not rtsp_source or object_age >= 650:
+                        thumbnail = cv2.resize(frame, (48, 27), interpolation=cv2.INTER_AREA) if rtsp_source else None
+                        refresh_age = 8_000 if objects else 2_000
+                        if (thumbnail is None or object_reference is None or object_age >= refresh_age
+                                or cv2.absdiff(thumbnail, object_reference).mean() >= 12):
+                            objects = detector.detect(frame)
+                            last_object_detection_pts = pts
+                            object_reference = thumbnail
                     if rgb:
                         scene = rgb.update(frame)
                     else:
@@ -656,35 +852,50 @@ def analyze(api, camera_id, threshold, job=None):
                     if article_detector:
                         seconds = pts / 1000
                         due = article_tracker.needs_frame(seconds)
-                        items, pocket_items = [], []
+                        items, pocket_items, recovered_items = [], [], []
                         if due and extended_article_tracking:
                             items, pocket_items = article_detector.detect_with_compact_views(frame, observed_tracks)
                         elif due:
                             items = article_detector.detect(frame, observed_tracks)
                             pocket_items = article_detector.detect(frame, observed_tracks, compact=True)
-                        article = article_tracker.update(observed_tracks, items, seconds, frame=frame)
-                        pocket = pocket_tracker.update(observed_tracks, pocket_items, seconds, frame=frame)
+                        if due:
+                            estimates = article_tracker.wrist_estimates(observed_tracks, seconds, frame.shape)
+                            recovered_items = article_detector.recover_near_wrist(frame, estimates, items + pocket_items)
+                        detections, views = merge_article_views(items, pocket_items + recovered_items)
+                        article = article_tracker.update(observed_tracks, detections, seconds, frame=frame, views=views)
                         if bag_transfer:
                             bag_suspects = bag_transfer.update(observed_tracks, items + pocket_items,
                                                                seconds, frame, bag_detector)
                         rule_candidates = behavior.rule_candidates(predictions, ARTICLE_ARBITRATION_THRESHOLD)
                         article_suspects = applicable_article_evidence(
-                            rule_candidates, set(article) | set(pocket) | bag_suspects, observed_tracks)
+                            rule_candidates, set(article) | bag_suspects, observed_tracks, bag_suspects=bag_suspects)
                         if rtsp_source:
                             article_suspects.difference_update(
                                 tid for tid, (label, score) in rule_candidates.items()
-                                if label == 4 and score >= .75 and (tid in supported_smoking or tid not in article)
+                                if label == 4 and score >= .75
+                                and (tid in supported_smoking or tid not in article_tracker.conventional_active)
                             )
                         deferred_smoking = smoking_gate.update(rule_candidates, article_suspects, observed_tracks,
                                                                behavior.inference_origins, ARTICLE_ARBITRATION_THRESHOLD)
                         if due:
                             article_trace = {
                                 "sample_time_ms": round(pts),
-                                "regular": article_tracker.trace, "pocket": pocket_tracker.trace,
+                                "trajectory": article_tracker.trace,
+                                "regular_detections": len(items), "compact_detections": len(pocket_items),
+                                "duplicate_detections": len(items) + len(pocket_items) + len(recovered_items) - len(detections),
+                                "pocket_wrist_estimates": len(estimates),
+                                "pocket_recovered_detections": len(recovered_items),
                                 "bag": bag_transfer.trace if bag_transfer else None,
-                                "raw_suspects": sorted(set(article) | set(pocket) | bag_suspects)[:32],
+                                "raw_suspects": sorted(set(article) | bag_suspects)[:32],
                                 "accepted_suspects": sorted(article_suspects)[:32],
                             }
+                            if pocket_motion:
+                                eligible = {tid for tid, (label, score) in predictions.items()
+                                            if label == 6 and score >= max(threshold, settings["event_threshold"])
+                                            and (tid, "theft_suspected", "model") in episodes.previous}
+                                repeated_pockets = pocket_motion.update(
+                                    observed_tracks, items + pocket_items, eligible, seconds)
+                                article_trace["repeated_pockets"] = sorted(repeated_pockets)[:32]
                     else:
                         deferred_smoking = set()
                     if smoking_motion:
@@ -714,7 +925,8 @@ def analyze(api, camera_id, threshold, job=None):
                         "evidence": {"reason": reason},
                     }
                 bag_episodes = bag_transfer.active if bag_transfer else None
-                new_events = episodes.started(candidates, pts, bag_episodes)
+                new_events = episodes.started(candidates, pts, bag_episodes, stand_episodes=rule.theft_episodes,
+                                              repeated_pockets=repeated_pockets)
                 jpeg = encode_event_image(frame) if new_events else None
                 photo = {"image_jpeg": jpeg} if jpeg is not None else {}
                 event_ids = []
@@ -767,6 +979,7 @@ def analyze(api, camera_id, threshold, job=None):
         status = "stopped"
         raise
     finally:
+        pose_models.close()
         if publisher:
             publisher.close()
         if recorder:

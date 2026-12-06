@@ -90,25 +90,44 @@ export function startWebcamFeed(id, stream, onError) {
   };
 }
 
-export function useSnapshots(sources, api) {
+export function useSnapshots(sources, api, focusedId) {
   const [snapshots, setSnapshots] = useState({});
-  const keys = sources.filter((source) => ["running", "completed", "failed", "stopped"].includes(source.status))
-    .map((source) => source.id + ":" + source.status + ":" + (source.run_id || "")).sort().join(",");
+  const keys = JSON.stringify(sources
+    .filter((source) => ["running", "completed", "failed", "stopped"].includes(source.status))
+    .map((source) => [source.id, source.status, source.run_id,
+      source.status === "running" && (!focusedId || source.id === focusedId)])
+    .sort(([a], [b]) => a.localeCompare(b)));
   useEffect(() => {
-    let disposed = false;
+    const controller = new AbortController();
     let timer;
-    const ids = keys ? keys.split(",").map((value) => value.split(":")[0]) : [];
-    async function poll() {
-      const rows = await Promise.all(ids.map(async (id) => {
-        try { return [id, await api("/cameras/" + id + "/snapshot")]; }
-        catch { return [id, { unavailable: true, people: [], frame_count: 0 }]; }
-      }));
-      if (disposed) return;
-      setSnapshots(Object.fromEntries(rows));
-      if (keys.includes(":running")) timer = setTimeout(poll, 100);
+    const all = JSON.parse(keys);
+    const active = all.filter(([, status]) => status === "running");
+    async function poll(entries, first) {
+      if (!entries.length) {
+        if (first) setSnapshots({});
+        return;
+      }
+      const query = new URLSearchParams();
+      for (const [id, , , image] of entries) {
+        query.append("camera_id", id);
+        if (image) query.append("image_id", id);
+      }
+      try {
+        const rows = await api("/cameras/snapshots?" + query, undefined, "GET", controller.signal);
+        if (controller.signal.aborted) return;
+        const next = Object.fromEntries(entries.map(([id]) => [id, rows[id] ?? null]));
+        setSnapshots((previous) => first ? next : { ...previous, ...next });
+        if (active.length) timer = setTimeout(() => poll(active, false), 100);
+      } catch {
+        if (controller.signal.aborted) return;
+        const failed = Object.fromEntries(entries.map(([id]) =>
+          [id, { unavailable: true, people: [], frame_count: 0 }]));
+        setSnapshots((previous) => first ? failed : { ...previous, ...failed });
+        timer = setTimeout(() => poll(entries, first), 1000);
+      }
     }
-    poll();
-    return () => { disposed = true; clearTimeout(timer); };
+    poll(all, true);
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [keys, api]);
   return snapshots;
 }

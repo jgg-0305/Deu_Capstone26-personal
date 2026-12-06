@@ -6,13 +6,15 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from io import BytesIO
 import logging
+from math import floor
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
 import av
+import numpy as np
 
 from backend.samples import MAX_CLIP_BYTES
-from backend.rtsp_protocol import MAX_PIXELS
+from backend.rtsp_protocol import ANALYSIS_FPS, MAX_PIXELS, PLANAR_FORMAT, PLANAR_HEADER
 
 PACKET_BUDGET = 32 * 1024 * 1024
 PACKET_WINDOW_MS = 24_000
@@ -28,14 +30,32 @@ class Frame:
     received: float
     image: av.VideoFrame
     lock: Lock = field(default_factory=Lock)
-    _raw: bytes | None = None
+    _raw: memoryview | None = None
     _jpeg: bytes | None = None
 
     def raw(self):
         with self.lock:
             if self._raw is None:
-                self._raw = self.image.to_ndarray(format="bgr24").tobytes()
+                pixels = np.ascontiguousarray(self.image.to_ndarray(format="bgr24"))
+                self._raw = memoryview(pixels).cast("B").toreadonly()
             return self._raw
+
+    def analysis_parts(self):
+        image = self.image
+        if image.format.name != PLANAR_FORMAT or image.width % 2 or image.height % 2:
+            return (self.raw(),)
+        # 카메라의 원본 색 공간을 보존하고 워커에서 실제 분석할 프레임만 BGR로 변환한다.
+        header = PLANAR_HEADER.pack(image.colorspace, image.color_range)
+        planes = image.planes
+        if all(plane.line_size == plane.width for plane in planes):
+            return (header, *(memoryview(plane)[:plane.width * plane.height].toreadonly()
+                              for plane in planes))
+        # 행에 패딩이 있으면 기존과 같은 연속된 YUV 배열로 옮긴다.
+        return header, memoryview(image.to_ndarray()).cast("B").toreadonly()
+
+    def analysis_payload(self):
+        parts = self.analysis_parts()
+        return parts[0] if len(parts) == 1 else b"".join(parts)
 
     def jpeg(self):
         with self.lock:
@@ -60,6 +80,24 @@ class Encoded:
     time_base: Fraction
     keyframe: bool
     position: float
+
+
+class AnalysisCadence:
+    """첫 표시 시각부터 1/3초 간격의 슬롯마다 실제 원본 프레임을 하나씩 선택한다."""
+
+    def __init__(self):
+        self.origin = None
+        self.slot = -1
+
+    def take(self, pts):
+        if self.origin is None:
+            self.origin = pts
+        # 카메라 타임베이스에서 밀리초로 바꿀 때 생기는 경계 반올림을 허용한다.
+        slot = floor((pts - self.origin + .5) * ANALYSIS_FPS / 1000)
+        if slot <= self.slot:
+            return False
+        self.slot = slot
+        return True
 
 
 def clip_packets(packets, event_ms, end_ms):
@@ -93,7 +131,8 @@ class Source:
         self.viewers = 0
         self.idle_at = None
         self.started = monotonic()
-        self.frames = deque(maxlen=6)
+        self.preview_frame = None
+        self.analysis_frame = None
         self.sequence = 0
         self.generation = 0
         self.stream = None
@@ -109,7 +148,8 @@ class Source:
     def clear(self):
         with self.condition:
             self.stream = None
-            self.frames.clear()
+            self.preview_frame = None
+            self.analysis_frame = None
             self.packets.clear()
             self.packet_bytes = 0
             self.condition.notify_all()
@@ -144,6 +184,7 @@ class Source:
         offset = None
         previous = (monotonic() - self.started) * 1000
         fallback_step = 1000 / float(stream.average_rate or 30)
+        analysis = AnalysisCadence()
         for packet in container.demux(stream):
             if self.expired():
                 break
@@ -169,16 +210,32 @@ class Source:
                 previous = pts
                 with self.condition:
                     self.sequence += 1
-                    self.frames.append(Frame(self.sequence, self.generation, pts, monotonic(), image))
+                    frame = Frame(self.sequence, self.generation, pts, monotonic(), image)
+                    self.preview_frame = frame
+                    if analysis.take(pts):
+                        self.analysis_frame = frame
                     self.condition.notify_all()
 
-    def next_frame(self, sequence, newest=False):
+    def next_frame(self, sequence):
         with self.condition:
-            self.condition.wait_for(lambda: self.stopped.is_set() or
-                                    (self.frames and self.frames[-1].sequence > sequence), timeout=1)
-            now = monotonic()
-            items = reversed(self.frames) if newest else iter(self.frames)
-            return next((item for item in items if item.sequence > sequence and now - item.received <= .5), None)
+            def ready():
+                frame = self.preview_frame
+                return self.stopped.is_set() or (frame is not None and frame.sequence > sequence)
+
+            self.condition.wait_for(ready, timeout=1)
+            frame = self.preview_frame
+            if frame is not None and frame.sequence > sequence and monotonic() - frame.received <= .5:
+                return frame
+            return None
+
+    def next_analysis_frame(self, sequence):
+        with self.condition:
+            def ready():
+                frame = self.analysis_frame
+                return frame is not None and frame.sequence > sequence and monotonic() - frame.received <= .5
+
+            self.condition.wait_for(lambda: self.stopped.is_set() or ready(), timeout=1)
+            return self.analysis_frame if not self.stopped.is_set() and ready() else None
 
     def recording(self, event_ms, end_ms):
         output = BytesIO()
@@ -266,7 +323,7 @@ def video_available(url):
     try:
         deadline = monotonic() + 8
         while not source.stopped.is_set() and monotonic() < deadline:
-            if source.next_frame(0, newest=True) is not None:
+            if source.next_frame(0) is not None:
                 return True
         return False
     finally:

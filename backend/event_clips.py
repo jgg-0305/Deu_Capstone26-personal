@@ -42,7 +42,8 @@ class LiveEventClips:
     def __init__(self, publish, copy_clip=None):
         self.publish = publish
         self.copy_clip = copy_clip
-        self.ffmpeg = which("ffmpeg")
+        # RTSP 녹화는 공유 수신기의 원본 패킷을 사용한다. 분석 샘플을 영상으로 반복하지 않는다.
+        self.ffmpeg = which("ffmpeg") if copy_clip is None else None
         self.frames = deque(maxlen=(PRE_MS + POST_MS) // FRAME_MS + 16)
         self.pending = []
         self.executor = ThreadPoolExecutor(max_workers=1)

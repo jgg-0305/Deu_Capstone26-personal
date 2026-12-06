@@ -2,7 +2,6 @@
 # 제한한다.
 """허용된 IP 카메라를 브라우저용 JPEG 스트림으로 중계한다."""
 
-import asyncio
 from ipaddress import ip_address
 import json
 import os
@@ -104,7 +103,7 @@ async def frames(url, authorized):
                 if not await anyio.to_thread.run_sync(authorized):
                     return
                 checked = monotonic()
-            frame = await anyio.to_thread.run_sync(source.next_frame, sequence, True)
+            frame = await anyio.to_thread.run_sync(source.next_frame, sequence)
             if frame is None:
                 if sequence == 0 and monotonic() - started >= 12:
                     return
@@ -114,29 +113,32 @@ async def frames(url, authorized):
             if data:
                 yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(data)}\r\n\r\n"
                        .encode("ascii") + data + b"\r\n")
-                await asyncio.sleep(.1)
     finally:
         if source is not None:
             sources.release(source)
         SLOTS.release()
 
 
-async def analysis_frames(url):
+async def analysis_frames(url, *, planar=False):
     source = None
     try:
         with anyio.CancelScope(shield=True):
             source = await anyio.to_thread.run_sync(sources.acquire, url)
         sequence = 0
         while not source.stopped.is_set():
-            frame = await anyio.to_thread.run_sync(source.next_frame, sequence)
+            frame = await anyio.to_thread.run_sync(source.next_analysis_frame, sequence)
             if frame is None:
                 # 프레임이 들어오지 않아도 연결을 유지해 워커의 임대 갱신을 기다린다.
                 yield HEADER.pack(0, 0, 0., 0, 0)
                 continue
             sequence = frame.sequence
-            data = await anyio.to_thread.run_sync(frame.raw)
-            yield HEADER.pack(len(data), frame.generation, frame.pts, frame.image.width, frame.image.height)
-            yield data
+            if planar:
+                parts = await anyio.to_thread.run_sync(frame.analysis_parts)
+            else:
+                parts = (await anyio.to_thread.run_sync(frame.raw),)
+            yield HEADER.pack(sum(map(len, parts)), frame.generation, frame.pts, frame.image.width, frame.image.height)
+            for part in parts:
+                yield part
     finally:
         if source is not None:
             sources.release(source)

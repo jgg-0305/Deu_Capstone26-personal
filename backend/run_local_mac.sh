@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # macOS의 프로젝트 전용 PostgreSQL과 웹 관제를 시작한다. 기존 DB 데이터를 Unix 소켓으로 열고, 저장된 접속 설정으로
-# 연결을 확인한 뒤 React를 빌드하여 통합 실행기에 넘긴다.
+# 연결을 확인한 뒤 React를 빌드하여 Redis도 준비하는 통합 실행기에 넘긴다.
 set -eo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 

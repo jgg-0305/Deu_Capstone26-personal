@@ -1,9 +1,17 @@
 from fractions import Fraction
+from itertools import product
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from backend.rtsp_shared import Encoded, Source, Sources, clip_packets
+import av
+import numpy as np
+
+from backend.event_clips import LiveEventClips
+from backend.rtsp_protocol import planar_payload_size
+from backend.rtsp_shared import AnalysisCadence, Encoded, Frame, Source, Sources, clip_packets
+from backend.worker import decode_planar_frame
 
 
 def packet(position, *, keyframe=False):
@@ -11,6 +19,69 @@ def packet(position, *, keyframe=False):
 
 
 class SharedRtspTests(unittest.TestCase):
+    def test_raw_frame_exposes_readonly_packed_bgr_pixels(self):
+        pixels = np.arange(5 * 65 * 3, dtype=np.uint8).reshape(5, 65, 3)
+        image = av.VideoFrame.from_ndarray(pixels, format="bgr24")
+        frame = Frame(1, 1, 0, 0, image)
+        raw = frame.raw()
+        self.assertTrue(raw.readonly)
+        self.assertEqual(raw, pixels.tobytes())
+        self.assertIs(frame.raw(), raw)
+        self.assertIs(frame.analysis_payload(), raw)
+
+    def test_planar_transport_recreates_the_original_bgr_pixels(self):
+        height = 12
+        for width, (colorspace, color_range) in product((66, 1920), ((1, 1), (5, 2))):
+            with self.subTest(width=width, colorspace=colorspace, color_range=color_range):
+                yuv = np.random.default_rng(1).integers(0, 256, (height * 3 // 2, width), dtype=np.uint8)
+                image = av.VideoFrame.from_ndarray(yuv, format="yuv420p")
+                image.colorspace, image.color_range = colorspace, color_range
+                frame = Frame(1, 1, 0., 0., image)
+                parts = frame.analysis_parts()
+                self.assertTrue(all(part.readonly for part in parts[1:]))
+                contiguous = all(plane.line_size == plane.width for plane in image.planes)
+                self.assertEqual(len(parts), 4 if contiguous else 2)
+                data = b"".join(parts)
+                self.assertEqual(len(data), planar_payload_size(width, height))
+                self.assertEqual(decode_planar_frame(data, width, height).tobytes(), frame.raw())
+
+    def test_analysis_cadence_selects_every_fifth_frame_of_a_15_fps_source(self):
+        cadence = AnalysisCadence()
+        accepted = [index for index in range(31)
+                    if cadence.take(round(117.2 + index * 1000 / 15, 2))]
+        self.assertEqual(accepted, [0, 5, 10, 15, 20, 25, 30])
+
+    def test_analysis_cadence_skips_missing_slots_without_bursts(self):
+        cadence = AnalysisCadence()
+        self.assertTrue(cadence.take(13))
+        self.assertTrue(cadence.take(1090))
+        self.assertFalse(cadence.take(1130))
+        self.assertTrue(cadence.take(1350))
+        self.assertFalse(cadence.take(1350))
+
+    def test_rtsp_preview_keeps_the_latest_image_without_replacing_the_analysis_sample(self):
+        images = [av.VideoFrame(64, 48, "yuv420p") for _ in range(7)]
+        for index, image in enumerate(images):
+            image.pts, image.time_base = index, Fraction(1, 15)
+        stream = SimpleNamespace(codec_context=SimpleNamespace(), average_rate=15)
+        packet = SimpleNamespace(pts=0, time_base=Fraction(1, 15), dts=None, decode=lambda: images)
+        container = SimpleNamespace(streams=SimpleNamespace(video=[stream]), demux=lambda _: iter((packet,)))
+        with patch("backend.rtsp_shared.monotonic", return_value=1.):
+            source = Source("rtsp://127.0.0.1/live", lambda _: None)
+            source.receive(container)
+            self.assertIs(source.next_frame(0).image, images[6])
+            self.assertIs(source.next_analysis_frame(0).image, images[5])
+
+    def test_rtsp_recorder_saves_source_clip_without_buffering_analysis_frames(self):
+        writes = []
+        recorder = LiveEventClips(lambda *row: writes.append(row),
+                                  copy_clip=lambda timestamp: (b"native", 15_000))
+        recorder.push(None, 0)
+        recorder.start(1000, ["event"])
+        recorder.push(None, 6000)
+        recorder.close()
+        self.assertEqual(writes, [("event", b"native", 15_000)])
+
     def test_preview_and_analysis_share_one_receiver(self):
         registry = Sources()
         begun = Event()

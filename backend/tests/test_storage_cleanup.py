@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import base64
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -23,6 +24,8 @@ from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
 
 from backend.api import app, database, resume_rtsp
+from backend.latest_status import LatestStatusCache
+from redis.exceptions import ConnectionError as RedisConnectionError
 from backend.behavior_upload import bundled_behavior_artifact
 from backend.kakao_notify import deliver_next, message
 from backend.kakao_images import signed_url
@@ -45,7 +48,7 @@ class StorageCleanupTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.folder = Path(self.directory.name)
-        for name in ('backend.storage.UPLOAD_DIR', 'backend.samples.UPLOAD_DIR'):
+        for name in ('backend.storage.UPLOAD_DIR', 'backend.samples.UPLOAD_DIR', 'backend.analysis_media.UPLOAD_DIR'):
             guard = patch(name, self.folder)
             guard.start()
             self.addCleanup(guard.stop)
@@ -81,6 +84,33 @@ class StorageCleanupTests(unittest.TestCase):
             db.execute("INSERT INTO auth_sessions(user_id, token_hash, expires_at) VALUES (%s, %s, now() + interval '1 hour')",
                        (user, hashlib.sha256(token.encode()).hexdigest()))
         return user, token
+
+    def test_batch_snapshot_checks_ownership_and_falls_back_when_redis_is_down(self):
+        visible, hidden, foreign = self.source(), self.source(), self.source()
+        visible_camera, hidden_camera, foreign_camera = [source["camera"] for source in (visible, hidden, foreign)]
+        foreign_owner, _ = self.user("owner")
+        with self.db() as db:
+            db.execute("UPDATE cameras SET owner_id = %s WHERE id = %s", (foreign_owner, foreign_camera))
+        for source in (visible, hidden):
+            (self.folder / f"{source['camera']}.analysis.json").write_text(json.dumps({
+                "run_id": source["run"], "fps": 5.0, "image": "preview",
+                "people": [{"label": 6, "score": .91, "points": [[.2, .3, .9]]}],
+            }))
+        redis = Mock()
+        redis.mget.side_effect = RedisConnectionError()
+        with patch.object(app.state, "latest_status_cache", LatestStatusCache(redis), create=True):
+            result = self.client.get("/api/v1/cameras/snapshots", params=[
+                ("camera_id", str(visible_camera)), ("camera_id", str(hidden_camera)),
+                ("camera_id", str(foreign_camera)), ("image_id", str(visible_camera)),
+                ("image_id", str(foreign_camera)),
+            ])
+        self.assertEqual(result.status_code, 200, result.text)
+        rows = result.json()
+        self.assertEqual(set(rows), {str(visible_camera), str(hidden_camera)})
+        self.assertEqual(rows[str(visible_camera)]["image"], "preview")
+        self.assertEqual(rows[str(hidden_camera)]["people"], [{"label": 6, "score": .91}])
+        self.assertNotIn("image", rows[str(hidden_camera)])
+        redis.mget.assert_called_once()
 
     def source(self, filename=None, sample=False):
         filename = filename or f'{uuid4()}.mp4'
@@ -224,6 +254,10 @@ class StorageCleanupTests(unittest.TestCase):
                 result = self.client.get(frames_path, headers=lease_headers)
                 self.assertEqual(result.content, b"shared-frame")
                 reader.assert_called_once_with("rtsp://camera%40local:only%23camera@172.30.1.61:554/stream1")
+            with patch("backend.api.analysis_frames", return_value=iter((b"shared-frame",))) as reader:
+                self.client.get(frames_path, headers=lease_headers | {"X-CCTV-Frame-Format": "yuv420p"})
+                reader.assert_called_once_with(
+                    "rtsp://camera%40local:only%23camera@172.30.1.61:554/stream1", planar=True)
             clip_path = f"/internal/v1/runs/{run_id}/recording?event_ms=20000"
             with patch("backend.api.sources.recording", return_value=(b"clip", 1000)) as recording:
                 self.assertEqual(self.client.get(clip_path, headers=lease_headers).content, b"clip")

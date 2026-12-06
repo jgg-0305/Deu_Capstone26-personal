@@ -31,10 +31,12 @@ from backend.behavior_upload import (
     MAX_MODEL_BYTES, MODEL_DIR, UPLOAD_PREFIX, bundled_behavior_artifact, bundled_rgb_artifact,
     normalize_behavior_model,
 )
-from backend.db import DatabaseConfigurationError, connect
+from backend.db import DatabaseConfigurationError, api_connection, api_connections
 from backend import kakao_notify
 from backend.kakao_images import IMAGE_BASE64_LIMIT, decode_jpeg, valid_signature
+from backend.latest_status import latest_status_cache, read_statuses
 from backend.live import BOUNDARY, analysis_frames, frames, registered_camera_url, require_rtsp_user
+from backend.rtsp_protocol import PLANAR_FORMAT, PLANAR_HEADER_NAME
 from backend.rtsp_shared import sources
 from backend.onvif import MEDIA, MEDIA2, camera_stream
 from backend.passwords import hasher, test_admin_enabled, verify_password
@@ -49,19 +51,22 @@ logger = logging.getLogger("uvicorn.error")
 
 def resume_rtsp_on_startup():
     try:
-        with connect() as db:
+        with api_connection() as db:
             resume_rtsp(db)
     except (Error, DatabaseConfigurationError):
         logger.warning("DB 준비 상태를 확인할 수 없어 RTSP 자동 재개를 건너뛰었습니다.")
 
 
 @asynccontextmanager
-async def lifespan(_app):
-    await anyio.to_thread.run_sync(resume_rtsp_on_startup)
-    try:
-        yield
-    finally:
-        await anyio.to_thread.run_sync(sources.close)
+async def lifespan(application):
+    with api_connections(), latest_status_cache() as cache:
+        application.state.latest_status_cache = cache
+        await anyio.to_thread.run_sync(resume_rtsp_on_startup)
+        try:
+            yield
+        finally:
+            application.state.latest_status_cache = None
+            await anyio.to_thread.run_sync(sources.close)
 
 
 app = FastAPI(title="CCTV API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -133,7 +138,7 @@ async def database_error(request: Request, exc: Error):
 
 
 def database():
-    with connect() as connection:
+    with api_connection() as connection:
         yield connection
 
 
@@ -944,7 +949,7 @@ def camera_live(camera_id: UUID, user: Owner, db: Db,
 
     def authorized():
         try:
-            with connect() as connection:
+            with api_connection() as connection:
                 current = lookup_user(connection, digest)
                 if current["role"] != "owner" or current["id"] != user["id"]:
                     return False
@@ -973,6 +978,25 @@ def camera_video(camera_id: UUID, user: User, db: Db):
     except (ValueError, FileNotFoundError):
         raise HTTPException(404, "영상 파일을 찾을 수 없습니다.") from None
     return FileResponse(path, media_type="video/mp4")
+
+
+@app.get("/api/v1/cameras/snapshots")
+def snapshots(request: Request, user: User, db: Db,
+              camera_id: Annotated[list[UUID], Query(min_length=1, max_length=100)],
+              image_id: Annotated[list[UUID] | None, Query(max_length=100)] = None):
+    rows = db.execute("""
+        SELECT c.id AS camera_id, r.id AS run_id
+        FROM cameras c
+        LEFT JOIN LATERAL (
+            SELECT id FROM inference_runs WHERE camera_id = c.id
+            ORDER BY started_at DESC, id DESC LIMIT 1
+        ) r ON true
+        WHERE c.id = ANY(%s) AND c.owner_id = %s AND c.deleted_at IS NULL
+          AND (c.source_type <> 'webcam' OR c.webcam_session_id = %s)
+    """, (camera_id, user["id"], user["session_id"])).fetchall()
+    # 권한과 최신 실행을 확인한 트랜잭션은 스냅샷을 읽기 전에 끝낸다.
+    db.commit()
+    return read_statuses(rows, set(image_id or ()), getattr(request.app.state, "latest_status_cache", None))
 
 
 @app.get("/api/v1/cameras")
@@ -1528,9 +1552,11 @@ def run_stream_url(db, run_id, lease, *, active=True):
 
 @app.get("/internal/v1/runs/{run_id}/frames")
 def shared_frames(run_id: UUID, authorized: Worker, db: Db,
-                  lease: Annotated[UUID, Header(alias="X-CCTV-Lease")]):
+                  lease: Annotated[UUID, Header(alias="X-CCTV-Lease")],
+                  frame_format: Annotated[str | None, Header(alias=PLANAR_HEADER_NAME)] = None):
     url = run_stream_url(db, run_id, lease)
-    return StreamingResponse(analysis_frames(url), media_type="application/octet-stream",
+    stream = analysis_frames(url, planar=True) if frame_format == PLANAR_FORMAT else analysis_frames(url)
+    return StreamingResponse(stream, media_type="application/octet-stream",
                              headers={"X-Accel-Buffering": "no"})
 
 

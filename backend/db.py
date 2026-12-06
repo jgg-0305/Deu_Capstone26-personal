@@ -3,17 +3,21 @@
 """웹 API와 관리 명령에서 사용하는 PostgreSQL 연결."""
 
 import os
+from contextlib import contextmanager
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+_api_pool = None
 
 
 class DatabaseConfigurationError(ValueError):
     """연결 문자열이 없거나 예시 값인 경우를 나타낸다."""
 
 
-def connect():
+def database_url():
     dsn = os.environ.get("CCTV_DATABASE_URL", "").strip()
     if not dsn:
         raise DatabaseConfigurationError("CCTV_DATABASE_URL에 실제 PostgreSQL 연결 정보를 설정하세요.")
@@ -23,4 +27,37 @@ def connect():
         raise DatabaseConfigurationError("CCTV_DATABASE_URL의 연결 문자열 형식을 확인하세요.") from None
     if options.get("user") == "USER" or options.get("password") == "PASSWORD":
         raise DatabaseConfigurationError("CCTV_DATABASE_URL의 USER와 PASSWORD를 실제 PostgreSQL 계정 값으로 바꾸세요.")
-    return psycopg.connect(dsn, row_factory=dict_row, connect_timeout=5)
+    return dsn
+
+
+def connect():
+    return psycopg.connect(database_url(), row_factory=dict_row, connect_timeout=5)
+
+
+@contextmanager
+def api_connections():
+    """API가 실행되는 동안 제한된 수의 연결을 재사용한다."""
+    global _api_pool
+    try:
+        dsn = database_url()
+    except DatabaseConfigurationError:
+        # 설정이 빠져도 API는 기동하고 DB 요청에서 기존 안내를 반환한다.
+        yield
+        return
+    with ConnectionPool(dsn, kwargs={"row_factory": dict_row, "connect_timeout": 5},
+                        min_size=2, max_size=12, timeout=3, open=False) as pool:
+        _api_pool = pool
+        try:
+            yield
+        finally:
+            _api_pool = None
+
+
+@contextmanager
+def api_connection():
+    if _api_pool is None:
+        with connect() as connection:
+            yield connection
+    else:
+        with _api_pool.connection() as connection:
+            yield connection

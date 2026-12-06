@@ -1,6 +1,7 @@
 fastapi>=0.121,<1
 uvicorn>=0.34,<1
-psycopg[binary]>=3.2,<4
+psycopg[binary,pool]>=3.2,<4
+redis>=5,<8
 argon2-cffi>=23.1,<26
 cryptography>=44
 av>=14,<19

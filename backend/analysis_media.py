@@ -46,7 +46,7 @@ def read_snapshot(camera_id, run_id):
     for delay in (.01, .02, .04):
         try:
             snapshot = json.loads(path.read_bytes())
-            return snapshot if snapshot["run_id"] == str(run_id) else None
+            return snapshot if isinstance(snapshot, dict) and snapshot.get("run_id") == str(run_id) else None
         except (FileNotFoundError, ValueError):
             return None
         except PermissionError:

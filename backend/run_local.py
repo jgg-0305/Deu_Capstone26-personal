@@ -13,6 +13,11 @@ import time
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from redis import Redis
+from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
+
 from backend.manage import migrate, register_models
 from backend.kakao_image_gateway import photo_gateway
 from backend.kakao_images import settings as image_settings
@@ -20,9 +25,75 @@ from backend.kakao_notify import delivery_link
 from backend.samples import ROOT
 
 
+LOCAL_REDIS_URL = "redis://127.0.0.1:6379/3"
+REDIS_CONTAINER = "deu-cctv-redis"
+REDIS_CONTAINER_LABEL = "deu-cctv.role=status-cache"
+
+
+def redis_ready(url):
+    try:
+        with Redis.from_url(url, socket_timeout=.3, socket_connect_timeout=.3, retry=Retry(NoBackoff(), 0)) as client:
+            return client.ping()
+    except (RedisError, ValueError):
+        return False
+
+
+def start_local_redis():
+    try:
+        if sys.platform == "darwin":
+            brew = shutil.which("brew")
+            if brew and shutil.which("redis-server"):
+                return subprocess.run([brew, "services", "start", "redis"], timeout=20, check=False).returncode == 0
+        elif sys.platform == "win32" and (docker := shutil.which("docker")):
+            # Windows의 로컬 엔진을 사용한다. 다른 Docker 컨텍스트에 캐시를 생성하지 않는다.
+            command = [docker, "--host", "npipe:////./pipe/docker_engine", "container"]
+            existing = subprocess.run(
+                [*command, "ls", "-a", "--filter", f"name=^/{REDIS_CONTAINER}$",
+                 "--filter", f"label={REDIS_CONTAINER_LABEL}", "--format", "{{.Names}}"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if existing.returncode:
+                return False
+            if existing.stdout.strip() == REDIS_CONTAINER:
+                return subprocess.run([*command, "start", REDIS_CONTAINER], timeout=20, check=False).returncode == 0
+            print("관제 상태 캐시용 Redis 컨테이너를 준비합니다.", flush=True)
+            return subprocess.run(
+                [*command, "run", "--detach", "--name", REDIS_CONTAINER, "--label", REDIS_CONTAINER_LABEL,
+                 "--publish", "127.0.0.1:6379:6379", "redis:7.4-alpine", "redis-server",
+                 "--save", "", "--appendonly", "no"],
+                timeout=180, check=False,
+            ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return False
+
+
+def configure_status_cache(env, disabled):
+    if disabled:
+        env.pop("CCTV_REDIS_URL", None)
+        return
+    url = env.get("CCTV_REDIS_URL", "").strip()
+    if not url and sys.platform in ("darwin", "win32"):
+        url = LOCAL_REDIS_URL
+    if not url:
+        return
+    env["CCTV_REDIS_URL"] = url
+    ready = redis_ready(url)
+    if not ready and url.startswith("redis://127.0.0.1:6379/") and start_local_redis():
+        deadline = time.monotonic() + 5
+        while not ready and time.monotonic() < deadline:
+            time.sleep(.25)
+            ready = redis_ready(url)
+    print("Redis 관제 상태 캐시를 연결했습니다." if ready else
+          "Redis 연결 대기 중. 관제 상태를 로컬 스냅샷에서 읽습니다.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--live-slots", type=int, choices=range(1, 9), default=3,
+                        help="한 워커가 동시에 분석할 실시간 카메라 수")
+    parser.add_argument("--no-redis", action="store_true", help="이 실행에서 Redis 관제 상태 캐시를 끔")
     args = parser.parse_args()
     if not (ROOT / "frontend/dist/index.html").is_file():
         parser.error("Build the frontend with npm --prefix frontend run build.")
@@ -32,6 +103,7 @@ def main():
     env.setdefault("CCTV_WORKER_TOKEN", secrets.token_urlsafe(32))
     if len(env["CCTV_WORKER_TOKEN"]) < 32:
         parser.error("CCTV_WORKER_TOKEN must contain at least 32 characters.")
+    configure_status_cache(env, args.no_redis)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     address = f"http://127.0.0.1:{args.port}"
@@ -92,7 +164,7 @@ def main():
                 print(f"분석 워커 종료({worker.returncode}). 2초 뒤 다시 시작합니다.", flush=True)
                 worker, worker_retry = None, now + 2
             if worker is None and now >= worker_retry:
-                worker = start("backend.worker", "--serve", "--api-url", address)
+                worker = start("backend.worker", "--serve", "--api-url", address, "--live-slots", str(args.live_slots))
             if notifier is not None and notifier.poll() is not None:
                 print(f"카카오톡 워커 종료({notifier.returncode}). 10초 뒤 다시 시작합니다.", flush=True)
                 notifier, notifier_retry = None, now + 10

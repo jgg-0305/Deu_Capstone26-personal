@@ -72,6 +72,7 @@ FastAPI
 | 웹 프런트엔드 | React · JavaScript/JSX · CSS · Vite | 영상 관제, 모델 설정, 사건 조회·재생·삭제 화면 |
 | 웹 백엔드 | Python · FastAPI · Uvicorn | 관제 로그인과 세션, 영상·사건 API, 분석 워커 연결 |
 | 데이터베이스 | **PostgreSQL** · psycopg 3 | 계정·카메라·대기열·분석 실행·사건·발송 기록 및 SQL 마이그레이션 |
+| 관제 상태 캐시 | Redis (선택) | 여러 관제 화면이 읽는 최신 FPS·인원수 등 통계 캐시 |
 | DB 관리 도구 | pgAdmin 4 | PostgreSQL 테이블, 관계와 인덱스 조회 |
 | 영상 처리와 추론 | OpenCV · Ultralytics YOLO11 · DeepSORT · PyTorch | 포즈 검출, 인물 추적, 행동 분류, 손 주변 상품·가방 추적 |
 | 알림 | 카카오 로그인 · 카카오톡 메시지 API | 연결 계정의 나와의 채팅 및 사건 사진 피드 |
@@ -145,7 +146,7 @@ Deu_Capstone26/
 
 Python 3.12, PostgreSQL 16 이상, Node.js 22.12 이상을 준비합니다. 모든 셸 명령은 이 저장소의 루트에서 실행합니다. Apple Silicon Mac에서는 ARM64 Python을 사용합니다.
 
-통합 실행기는 PostgreSQL 마이그레이션과 기본 모델 등록을 처리하고, FastAPI가 준비되면 분석 워커를 시작합니다. 워커는 내부 토큰으로 API에 연결하므로 관제 화면에는 회원가입과 로그인으로 접속하면 됩니다.
+통합 실행기는 PostgreSQL 마이그레이션과 기본 모델 등록을 처리하고, FastAPI가 준비되면 분석 워커를 시작합니다. Windows와 macOS에서는 [Redis 관제 상태 캐시](#관제-상태-조회와-redis)도 자동으로 연결합니다. 워커는 내부 토큰으로 API에 연결하므로 관제 화면에는 회원가입과 로그인으로 접속하면 됩니다.
 
 ### Windows PowerShell
 
@@ -331,6 +332,80 @@ export CCTV_RTSP_URLS='["rtsp://192.168.1.50:554/live"]'
 
 기존 설치는 Mac에서 `.venv-web/bin/python -m pip install -r backend/requirements.txt`, Windows PowerShell에서 `.\.venv-web\Scripts\python.exe -m pip install -r backend/requirements.txt`로 웹 의존성을 업데이트합니다. 통합 실행기는 RTSP 수신기를 공유하도록 FastAPI 프로세스 한 개를 시작합니다. 직접 배포할 때도 카메라당 API 수신 프로세스를 한 개로 둡니다. 분석 워커는 API를 통해 프레임을 받으며, 카메라의 기본 스트림과 서브스트림을 함께 열면 스트림마다 연결이 생깁니다.
 
+### Mac RTSP 분석에서 Metal 가속 사용
+
+Apple Silicon Mac에서 RTSP의 포즈, 가판대·결제기, 상품·가방 YOLO 연산을 Metal로 실행하려면 평소 서버 실행 전에 다음 변수를 설정합니다. DeepSORT는 안정적으로 이어지는 단일 인물의 외형 특징을 최대 두 분석 프레임까지 재사용하고, 행동 모델은 기존 장치에서 실행합니다.
+
+한 워커에서 여러 카메라가 Metal을 쓰면 가중치와 검출 설정이 같은 YOLO 모델을 공유합니다. 모델이 준비된 뒤에는 GPU 실행과 결과 복사만 한 번에 하나씩 처리합니다. 각 모델의 전처리와 CPU 박스 중복 제거는 다른 모델이 Metal을 사용하는 동안 실행할 수 있습니다. 추적 ID와 행동 기록은 카메라별로 관리합니다. 실시간 워커의 DeepSORT는 인물 ID마다 최근 외형 특징을 최대 256개 보관합니다.
+
+RTSP에서 짧은 프레임 공백 뒤 한 사람만 검출되면, DeepSORT가 직전 인물과 연결하지 못했을 때 마지막 검출의 위치와 외형을 한 번 더 비교합니다. 두 조건이 모두 맞으면 기존 ID의 행동 기록을 이어갑니다.
+상품 검출은 정확히 같은 손목 영역의 예측을 재사용합니다. RTSP 분석 워커는 같은 연결에서 대기열이 쌓이면 최대 약 1초 대기한 일반 프레임을 시간순으로 처리합니다. 상품 이동이나 도난 재확인에 필요한 프레임은 최대 약 1.7초 보존합니다. API와 워커는 지원되는 카메라 프레임을 YUV420P로 전송하고 분석 직전에 BGR로 복원합니다. 원본 보기와 사건 녹화는 공유 수신기의 원본 영상과 압축 패킷을 사용합니다.
+
+```bash
+export CCTV_RTSP_YOLO_DEVICE=mps
+export PYTORCH_ENABLE_MPS_FALLBACK=1
+bash backend/run_local_mac.sh --port 8000
+```
+
+Metal을 사용할 수 없으면 기존 장치로 시작합니다. Mac에서 기본 장치로 돌아가려면 두 환경 변수를 `unset`으로 해제하고 재시작합니다. Windows는 평소 PowerShell 실행 명령을 그대로 사용합니다.
+
+M1 8GB에서 동일한 FHD 15 FPS 영상 4편을 실시간 송출해 수정 전후 각각 세 번 측정했습니다. YOLO11m 포즈의 입력 크기는 480, 행동·사건 기준은 90%였고 포즈 배치는 껐습니다. 원본 영상 54초 동안 4채널 합산 평균 분석량은 7.72 FPS에서 8.58 FPS로 늘었습니다. 표시한 도난 12구간을 세 번씩 평가한 결과, 새 도난 사건이 저장된 구간은 총 36개 중 수정 전 2개, 수정 후 3개였습니다. 표시한 정상 구간의 도난 오탐은 전후 모두 0건이었습니다.
+
+기본 실행에서는 카메라별 포즈 프레임을 한 장씩 처리합니다. 포즈 배치를 시험하려면 같은 터미널에서 `export CCTV_RTSP_POSE_BATCH=1`을 추가한 뒤 서버를 실행합니다. 같은 포즈 모델 파일을 사용하고 프레임 크기, 처리 해상도, 검출 신뢰도가 같은 요청을 최대 네 장까지 묶습니다. M1의 FHD 4채널 시험에서는 배치를 켰을 때 분석 FPS가 떨어졌습니다. 시험 후에는 `unset CCTV_RTSP_POSE_BATCH`로 해제하고 재시작합니다.
+
+Metal RTSP 포즈에 FP16을 적용하려면 `CCTV_RTSP_POSE_FP16=1`을 설정하고 서버를 다시 시작합니다. 기존 Mac 실행기를 쓸 때는 `.local-db/web.env`에 저장할 수 있습니다. 같은 포즈 가중치와 판정 기준을 사용하며, 정밀도 변경에 따라 관절 좌표나 모델 점수가 소폭 달라질 수 있습니다. 이 변수를 설정하지 않으면 Metal 포즈는 FP32로 실행됩니다.
+
+RTSP에서 누락된 행동 추론을 다음 실제 관절 관측에서 재시도하는 기능은 `CCTV_RTSP_RETRY_BEHAVIOR=1`로 시험할 수 있습니다. 관절 수집 조건과 신뢰도 기준을 그대로 적용합니다. 실시간 FHD 4채널에서 도난 감지율 개선이 재현될 때까지 선택 설정으로 사용합니다.
+
+RTSP의 시간 기반 행동 모델에서 도난 점수가 기준을 처음 넘고 일반 판정이 아직 나오지 않으면, 새 관절 관측 세 개가 연속으로 들어온 뒤 한 번 더 추론합니다. 두 추론이 모두 도난 기준을 충족하면 다음 정기 추론 전에도 사건을 저장할 수 있습니다.
+
+정기 추론에서 도난이 연속으로 가장 높은 점수를 받고 두 점수가 기준의 5%p 이내에 있으면, 정기 주기 사이의 관절도 확인합니다. 이 경우에도 실제 경보는 두 추론이 각각 판정 기준을 넘어야 저장합니다.
+
+RTSP 입력 타임스탬프에 짧은 공백이 있어도 같은 인물의 첫 도난 점수가 이미 기준을 충족했다면 다음 정기 추론에서 확인할 수 있습니다. 빠진 프레임은 관절 미관측으로 기록하며, 실제 분석 프레임에서 인물이 사라지면 앞선 확인 근거를 폐기합니다.
+
+기본 실시간 분석 슬롯은 3개입니다. 4채널을 동시에 시험할 때는 `bash backend/run_local_mac.sh --port 8000 --live-slots 4`로 실행합니다. TCP PostgreSQL에 연결하는 환경에서는 `python -m backend.run_local --port 8000 --live-slots 4`를 사용합니다.
+
+### 관제 상태 조회와 Redis
+
+웹 서버는 PostgreSQL 연결을 풀에서 재사용합니다. 관제 화면은 카메라별 상태를 한 요청에 묶고, 집중 보기에서는 선택한 영상만 분석 이미지를 받습니다. PostgreSQL은 사용자 권한, 작업 상태, 사건, 발송 이력을 계속 관리합니다.
+
+Windows와 macOS의 통합 실행기는 기본으로 `redis://127.0.0.1:6379/3`을 사용합니다. 같은 주소에 Redis가 실행 중이면 그대로 연결합니다. 기존 설치에서 Redis Python 패키지가 없다면 해당 가상환경에서 `python -m pip install -r backend/requirements.txt`로 의존성을 업데이트합니다.
+
+**Windows PowerShell**에서는 Docker Desktop을 설치하고 Linux 컨테이너 모드로 실행해 둡니다. 통합 실행기는 처음 실행할 때 `deu-cctv-redis` 컨테이너를 만들고, 이후에는 같은 컨테이너를 다시 사용합니다. 첫 실행에는 Redis 이미지 다운로드 시간이 걸릴 수 있습니다. [Docker Desktop 설치 안내](https://docs.docker.com/desktop/setup/install/windows-install/)
+
+```powershell
+$Py = ".\.venv-web\Scripts\python.exe"
+& $Py -m backend.run_local --port 8000
+```
+
+**macOS Terminal**에서는 Redis를 처음 한 번 설치합니다. 이후에는 통합 실행기가 필요할 때 Homebrew Redis 서비스를 시작합니다. [Redis 설치 안내](https://redis.io/docs/latest/install/install-stack/)
+
+```bash
+brew install redis
+bash backend/run_local_mac.sh --port 8000
+```
+
+연결되면 터미널에 `Redis 관제 상태 캐시를 연결했습니다.`가 표시됩니다. Redis를 시작하거나 연결할 수 없으면 관제 API는 상태를 로컬 스냅샷에서 읽습니다. 영상과 사건 클립은 계속 파일에서 제공됩니다.
+
+다른 Redis 서버를 쓰려면 Windows PowerShell에서 `$env:CCTV_REDIS_URL`을 설정하거나 Mac의 `.local-db/web.env`에 `CCTV_REDIS_URL`을 저장합니다. Uvicorn으로 API를 직접 실행할 때도 이 변수를 설정합니다. 통합 실행에서 캐시를 끄려면 기존 명령 뒤에 `--no-redis`를 붙입니다.
+
+#### 관제 API 부하 시험
+
+M1에서 격리된 PostgreSQL과 Redis를 사용해 가상 분석 실행 20개에 스냅샷을 채널당 초당 4회 목표로 게시했습니다. HTTP 부하 클라이언트로 관제 화면 8개와 16개의 요청을 만들고 구성별로 두 번 실행했습니다. p95는 화면 하나가 한 번의 갱신을 완료하는 데 걸린 시간입니다. 실제 브라우저의 연결 개수 제한, 모델 추론과 RTSP 송출은 시험에 포함하지 않았습니다.
+
+| 화면 | 구성 | 갱신 p95 범위 | 전체 관제 갱신/초 | PostgreSQL 신규 세션/초 |
+| --- | --- | --- | ---: | ---: |
+| 집중 보기 | 기존 개별 조회 | 2,556–4,761 ms | 3.5 | 99.6 |
+| 집중 보기 | 일괄 조회 + 연결 풀 | 22–34 ms | 64.6 | 1.6 |
+| 집중 보기 | 일괄 조회 + 연결 풀 + Redis | 16–23 ms | 68.4 | 1.3 |
+| 바둑판 보기 | 기존 개별 조회 | 2,750–3,860 ms | 3.5 | 102.5 |
+| 바둑판 보기 | 일괄 조회 + 연결 풀 | 191–585 ms | 32.7 | 2.1 |
+| 바둑판 보기 | 일괄 조회 + 연결 풀 + Redis | 136–196 ms | 36.5 | 1.9 |
+| 집중 보기 16개 | 일괄 조회 + 연결 풀 | 100–276 ms | 89.8 | 1.1 |
+| 집중 보기 16개 | 일괄 조회 + 연결 풀 + Redis | 40–95 ms | 122.5 | 1.1 |
+
+패널 16개를 집중 보기로 열면 Redis 사용 시 완료 갱신 수가 약 36% 증가했습니다. 캐시 적중 시 반복되는 통계 파일의 읽기와 전체 JSON 해석을 피할 수 있습니다. 접근 권한과 최신 실행 확인은 PostgreSQL에서 하므로 갱신당 DB 조회 횟수는 동일합니다. 처리량이 늘면서 시험의 전체 SQL 실행 횟수도 초당 약 277회에서 344회로 증가했습니다. 시험의 바둑판 보기는 20채널 이미지를 모두 요청해 캐시 조회 경로를 사용하지 않았습니다. 이때 관측된 두 구성의 지연 차이는 Redis 효과로 해석할 수 없습니다.
+
 ### 카메라 여러 대 등록과 추가
 
 1. **카메라 정보를 준비합니다.** 설치 위치와 표시 이름, 카메라의 고정 IP 또는 DHCP 예약 주소, RTSP 포트와 스트림 경로를 확인합니다. 서버에서 각 카메라의 영상이 열리는지 먼저 확인합니다. 벤더별로 경로가 다르므로 실제 카메라에서 확인한 경로를 사용합니다.
@@ -418,7 +493,7 @@ export CCTV_RTSP_PORTS='554'
 | 인물별 행동 분류 | 기본 `train/1_behavior/output/kpt_behavior.pth` (KeypointLSTM v2 + HandFusion). 다른 호환 `.pth`는 **행동 모델 파일 첨부**에서 선택합니다. |
 | 장면 전체 행동 분류 | 매니페스트에 등록된 `model_final.pth`. ResNet50과 LSTM으로 장면을 분석하는 선택 모델입니다. |
 | 가판대와 결제기 | `model/objects.pt`. 인물의 관절과 함께 가판대·결제기 규칙에 사용합니다. |
-| 상품과 가방 | Windows와 macOS 모두 `.local-models/article.pt` 또는 `.local-models/article-item.pt`를 자동으로 찾습니다. `CCTV_ARTICLE_MODEL`을 지정하면 해당 경로가 우선합니다. 가방 가중치는 `.local-models/yolo11s-bag.pt`입니다. |
+| 상품과 가방 | Windows와 macOS 모두 저장소의 `model/article-occlusion-expanded.pt`를 기본 상품 가중치로 사용합니다. 직접 지정한 `CCTV_ARTICLE_MODEL`이 우선합니다. 기본 가중치 파일이 없는 이전 체크아웃에서는 `.local-models/article.pt`, `.local-models/article-item.pt`를 차례로 찾습니다. 가방 가중치는 `.local-models/yolo11s-bag.pt`입니다. |
 
 상품·가방 가중치가 있고 YOLO11m Pose가 등록돼 있으면 새 영상의 기본 포즈 모델로 YOLO11m을 선택합니다. 가방 추적은 상품 추적과 YOLO11m Pose를 함께 쓸 때 켜집니다. 직접 선택한 포즈 모델이나 `CCTV_DEFAULT_POSE_MODEL` 설정은 우선합니다. 장면 단위 행동 모델을 사용하면 상품·가방 추적은 적용되지 않습니다.
 

@@ -30,10 +30,11 @@ function position(ms) {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-async function request(path, body, method = body === undefined ? "GET" : "POST") {
+async function request(path, body, method = body === undefined ? "GET" : "POST", signal) {
   const file = body instanceof File;
   const response = await fetch("/api/v1" + path, {
     method,
+    signal,
     headers: { "X-CCTV-Request": "1", ...(body !== undefined && { "Content-Type": file ? "application/octet-stream" : "application/json" }) },
     body: file ? body : body === undefined ? undefined : JSON.stringify(body),
   });
@@ -229,8 +230,8 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
   const streams = useRef(new Map());
   const mounted = useRef(true);
   const all = sources.map((source) => ({ ...source, stream: webcams[source.id] }));
-  const snapshots = useSnapshots(sources, api);
   const chosen = all.find((source) => source.id === selection) ?? all[0];
+  const snapshots = useSnapshots(sources, api, layout === "focus" ? chosen?.id : null);
   const configured = configuredSettings(models);
   const newSourceSettings = settings;
 
