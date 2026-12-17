@@ -19,6 +19,83 @@ def distribution(theft):
 
 
 class TheftConfirmationTests(unittest.TestCase):
+    def test_post_gap_probe_needs_two_consecutive_live_scores(self):
+        model = torch.nn.Identity()
+        model.behavior_input_config = {"sample_fps": 3}
+        track = {"track_id": 1, "bbox": [0, 0, 100, 100]}
+        features = {1: np.ones(34, dtype=np.float32)}
+        for first, second, skip, expected in ((.94, .96, False, 6), (.89, .96, False, 0),
+                                               (.94, .89, False, 0), (.94, .96, True, 0)):
+            with patch.object(TrackBehaviorBuffer, "_build_and_load", return_value=model):
+                buffer = TrackBehaviorBuffer("unused", seq_len=10, stride=5, device="cpu", abn_conf_thr=.9,
+                                             theft_confirmation_threshold=.9, fast_theft_confirmation=True,
+                                             max_source_gap_seconds=2.)
+            with patch.object(buffer, "_infer", side_effect=map(distribution, [0., first, second])):
+                for slot in [*range(6), 9, 10, 11]:
+                    out = buffer.update([track], {}, slot / 3, features=features)
+                self.assertEqual(out[1][0], 0)
+                self.assertEqual(buffer.theft_recheck_slots(), int(first >= .9))
+                result = buffer.update([track], {}, (13 if skip else 12) / 3, features=features)
+                self.assertEqual(result[1][0], expected)
+                self.assertEqual(buffer.theft_recheck_slots(), 0)
+
+    def test_delayed_high_theft_keeps_original_check_time_and_requires_two_scores(self):
+        model = torch.nn.Identity()
+        model.behavior_input_config = {"sample_fps": 3}
+        track = {"track_id": 1, "bbox": [0, 0, 100, 100]}
+        features = {1: np.ones(34, dtype=np.float32)}
+        for score in (.89, .92):
+            with patch.object(TrackBehaviorBuffer, "_build_and_load", return_value=model):
+                buffer = TrackBehaviorBuffer("unused", seq_len=10, stride=5, device="cpu", abn_conf_thr=.9,
+                                             theft_confirmation_threshold=.9, fast_theft_confirmation=True)
+            # 정상 창에서 시작해 EMA가 단일 후보만으로 확정되지 않게 한다.
+            with patch.object(buffer, "_infer", side_effect=map(distribution, [0., .938, score])) as infer:
+                for slot in range(14):
+                    buffer.update([track], {}, slot / 3, features=features)
+                # 14, 15번 슬롯 유실 후 16번에서 정기 추론을 보충한다.
+                for _ in range(2):
+                    self.assertEqual(buffer.update([track], {}, 16 / 3, features=features)[1][0], 0)
+                    self.assertEqual(buffer.theft_recheck_slots(), 1)
+                self.assertEqual(infer.call_count, 2)
+                result = buffer.update([track], {}, 17 / 3, features=features)
+                self.assertEqual(result[1][0], 6 if score >= .9 else 0)
+                self.assertEqual(buffer.theft_recheck_slots(), 0)
+
+    def test_metal_article_warmup_runs_once_for_both_hands(self):
+        with patch("ultralytics.YOLO") as load, patch.object(ArticleDetector, "_predict") as predict:
+            load.return_value.overrides = {"imgsz": 256}
+            load.return_value.predictor = None
+            detector = ArticleDetector("article.pt")
+            detector.device = "mps"
+            detector.warmup_live()
+            detector.model.predictor = object()
+            detector.warmup_live()
+            self.assertEqual([len(call.args[0]) for call in predict.call_args_list], [1, 2, 3, 6])
+            for call in predict.call_args_list:
+                self.assertTrue(call.kwargs["fast"])
+                self.assertTrue(all(crop.shape == (256, 256, 3) for crop in call.args[0]))
+
+    def test_live_dropped_stride_recovers_once_and_keeps_original_schedule(self):
+        model = torch.nn.Identity()
+        model.behavior_input_config = {"sample_fps": 3}
+        track = {"track_id": 1, "bbox": [0, 0, 100, 100]}
+        features = {1: np.ones(34, dtype=np.float32)}
+        for missing_person in (False, True):
+            with self.subTest(missing_person=missing_person):
+                with patch.object(TrackBehaviorBuffer, "_build_and_load", return_value=model):
+                    buffer = TrackBehaviorBuffer("unused", seq_len=5, stride=5, device="cpu",
+                                                 theft_confirmation_threshold=.9, fast_theft_confirmation=True)
+                with patch.object(buffer, "_infer", return_value=distribution(.1)) as infer:
+                    for slot in range(4):
+                        buffer.update([track], {}, slot / 3, features=features)
+                    if missing_person:
+                        buffer.update([], {}, 4 / 3)
+                    for slot in range(5, 9):
+                        buffer.update([track], {}, slot / 3, features=features)
+                        self.assertEqual(infer.call_count, 0 if missing_person else 1)
+                    buffer.update([track], {}, 9 / 3, features=features)
+                    self.assertEqual(infer.call_count, 1 if missing_person else 2)
+
     def test_rtsp_early_theft_check_survives_a_dropped_source_slot(self):
         model = torch.nn.Identity()
         model.behavior_input_config = {"sample_fps": 3}
@@ -66,14 +143,14 @@ class TheftConfirmationTests(unittest.TestCase):
                                                  fast_theft_confirmation=True)
                 track = {"track_id": 1, "bbox": [0, 0, 100, 100]}
                 features = {1: np.ones(34, dtype=np.float32)}
-                scores = [.86, .88, .92, confidence]
+                scores = [.834, .78, .79, .92, confidence]
                 with patch.object(buffer, "_infer", side_effect=map(distribution, scores)) as infer:
-                    for slot in range(12):
+                    for slot in range(8):
                         result = buffer.update([track], {}, slot / 3, features=features)
                         self.assertEqual(result.get(1, (0, 0.))[0], 0)
-                    self.assertEqual(infer.call_count, 3)
-                    self.assertEqual(buffer.update([track], {}, 12 / 3, features=features)[1][0], expected)
                     self.assertEqual(infer.call_count, 4)
+                    self.assertEqual(buffer.update([track], {}, 8 / 3, features=features)[1][0], expected)
+                    self.assertEqual(infer.call_count, 5)
 
     def test_rtsp_theft_checks_a_new_window_early_without_lowering_the_threshold(self):
         for early_score, missed, expected_calls in ((.94, False, 3), (.89, False, 3), (.94, True, 2)):
@@ -101,6 +178,26 @@ class TheftConfirmationTests(unittest.TestCase):
                     if not missed and early_score < .9:
                         buffer.update([track], {}, 13 / 3, features=features)
                         self.assertEqual(buffer.update([track], {}, 14 / 3, features=features)[1][0], 6)
+
+    def test_early_theft_evidence_is_used_when_the_next_check_is_also_regular(self):
+        for final_score, expected in ((.92, 6), (.89, 0)):
+            with self.subTest(final_score=final_score):
+                model = torch.nn.Identity()
+                model.behavior_input_config = {"sample_fps": 3}
+                with patch.object(TrackBehaviorBuffer, "_build_and_load", return_value=model):
+                    buffer = TrackBehaviorBuffer("unused", seq_len=10, stride=5, device="cpu", abn_conf_thr=.9,
+                                                 theft_confirmation_threshold=.9, fast_theft_confirmation=True)
+                track = {"track_id": 1, "bbox": [0, 0, 100, 100]}
+                features = {1: np.ones(34, dtype=np.float32)}
+                with patch.object(buffer, "_infer", side_effect=map(distribution, [.834, .94, final_score])):
+                    for slot in range(10):
+                        buffer.update([track], {}, slot / 3, features=features)
+                    self.assertTrue(buffer.waiting_for_theft_confirmation(10 / 3))
+                    self.assertEqual(buffer.update([track], {}, 13 / 3, features=features)[1][0], 0)
+                    result = buffer.update([track], {}, 14 / 3, features=features)[1]
+                    self.assertEqual(result[0], expected)
+                    if expected:
+                        self.assertAlmostEqual(result[1], final_score)
 
     def test_live_inference_resumes_on_the_next_real_observation_after_a_missed_stride(self):
         model = torch.nn.Identity()
@@ -142,6 +239,31 @@ class TheftConfirmationTests(unittest.TestCase):
         self.assertEqual(len(regular), 1)
         self.assertEqual(len(compact), 1)
         self.assertEqual(regular[0][:2], compact[0][:2])
+
+    def test_extended_hand_zoom_uses_the_existing_batch_and_rejects_background(self):
+        detector = ArticleDetector.__new__(ArticleDetector)
+        detector.size = 160
+        image = np.zeros((480, 480, 3), dtype=np.uint8)
+        image[213:227, 185:199] = 235
+        points = np.zeros((17, 3))
+        points[9], points[7], points[11] = (220, 220, .98), (300, 220, .98), (375, 220, .98)
+        tracks = [{"bbox": [140, 20, 400, 420], "keypoints": points}]
+        empty = SimpleNamespace(boxes=SimpleNamespace(data=torch.empty((0, 6))))
+        # 중심 상품 한 개, 영역 가장자리의 배경 검출 한 개, 약한 검출 한 개.
+        detail = SimpleNamespace(boxes=SimpleNamespace(data=torch.tensor([
+            [64., 64., 96., 96., .6, 0.], [0., 0., 25., 25., .7, 0.], [32., 72., 50., 88., .3, 0.],
+        ])))
+        with patch.object(detector, "_predict", return_value=[empty] * 2 + [detail]) as predict:
+            regular, compact = detector.detect_with_compact_views(image, tracks, near_transfer=True)
+            predict.assert_called_once()
+            self.assertEqual(len(predict.call_args.args[0]), 3)
+            self.assertEqual(regular, [])
+            self.assertEqual(len(compact), 1)
+            self.assertEqual(compact[0][0], (183, 211, 201, 229))
+            points[11] = (240, 230, .98)
+            predict.return_value = [empty] * 3
+            detector.detect_with_compact_views(image, tracks, near_transfer=True)
+            self.assertEqual(len(predict.call_args.args[0]), 3)
 
     def test_requires_two_fresh_windows_and_clears_confirmation_on_gap(self):
         model = torch.nn.Identity()
@@ -465,6 +587,79 @@ class ArticleContinuationTests(unittest.TestCase):
         self.assertIn(1, tracker.update([person], [], 22 / 3))
 
 
+    def test_rtsp_withdrawal_reserves_only_matching_views_after_a_reliable_reach(self):
+        for case in ("match", "single_view", "gap", "new_id", "stationary", "weak_pose", "file"):
+            with self.subTest(case=case):
+                tracker = ArticleTracker(pocket_recovery=True, continuous_carry=True,
+                                         strict_concealment=True, recover_compressed=case != "file")
+                points = np.zeros((17, 3))
+                points[12] = (50, 60, 1)
+                points[10] = (80 if case == "stationary" else 95, 60, .6 if case == "weak_pose" else 1)
+                person = {"track_id": 1, "bbox": [0, 0, 100, 100], "keypoints": points}
+                tracker.update([person], [], 0.)
+                self.assertEqual(tracker.pocket_recheck_slots(), 0)
+                points[10] = (80, 60, 1)
+                person["track_id"] = 2 if case == "new_id" else 1
+                views = [{"regular"} if case == "single_view" else {"regular", "compact"}]
+                item = ((87, 56, 95, 64), .32, np.ones(32, np.float32) / 32)
+                slot = 2 if case == "gap" else 1
+                self.assertFalse(tracker.update([person], [item], slot / 3, views=views))
+                self.assertEqual(tracker.pocket_recheck_slots(), 5 if case == "match" else 0)
+                if case == "match":
+                    for step in range(1, 6):
+                        self.assertFalse(tracker.update([person], [], (slot + step) / 3))
+                        self.assertEqual(tracker.pocket_recheck_slots(), 5 - step)
+                tracker.reset()
+                self.assertEqual(tracker.pocket_recheck_slots(), 0)
+
+    def test_rtsp_pocket_recheck_requires_three_matches_then_two_visible_changes(self):
+        for case in ("hidden", "lost_tail", "lost_start", "wrong_offset", "too_short", "different", "visible", "put_down",
+                     "two_samples", "gap", "new_id", "file"):
+            with self.subTest(case=case):
+                tracker = ArticleTracker(pocket_recovery=True, continuous_carry=True,
+                                         strict_concealment=True, recover_compressed=case != "file")
+                points = np.zeros((17, 3))
+                points[12] = [50, 65, 1]
+                person = {"track_id": 1, "bbox": [0, 0, 100, 100], "keypoints": points}
+                empty = np.full((100, 100, 3), (255, 0, 0), np.uint8)
+                item = empty.copy()
+                item[53:61, 48:56] = (0, 0, 255)
+                pocket = (48, 53, 56, 61)
+                appearance = article_appearance(item, pocket)
+                # 같은 손으로 상품을 옮긴 뒤 4초 이상 검출이 끊긴다.
+                # 이동 끝의 두 슬롯이 빠지면 원래 재연결 기한의 마지막 슬롯에서 재검사가 시작된다.
+                path = (88, 80, 72, 64, 56)
+                if case in ("lost_start", "wrong_offset"):
+                    path = (75, 70, 65)
+                elif case in ("lost_tail", "too_short"):
+                    path = path[:3 if case == "lost_tail" else 2]
+                for slot, x in enumerate(path):
+                    points[10] = [x - 15 if case == "wrong_offset" else x, 30, .98]
+                    box = (x-4, 26, x+4, 34)
+                    self.assertFalse(tracker.update([person], [(box, .7, appearance)], slot / 3))
+                for slot in range(5, 18):
+                    self.assertFalse(tracker.update([person], [], slot / 3))
+                points[10] = [52, 57, .98]
+                for slot, score in enumerate((.34, .33, .26), 18):
+                    observed = empty if case == "different" and slot == 19 else item
+                    detections = [(pocket, score, article_appearance(observed, pocket))]
+                    if case == "two_samples" and slot == 20:
+                        detections = []
+                    self.assertFalse(tracker.update([person], detections, slot / 3, observed))
+                    if case == "hidden":
+                        self.assertEqual(tracker.pocket_recheck_slots(), 5 - (slot - 18))
+                if case == "new_id":
+                    person["track_id"] = 2
+                if case == "put_down":
+                    points[10] = [41, 59, .98]
+                after = item if case in ("visible", "put_down") else empty
+                self.assertFalse(tracker.update([person], [], 7., after))
+                result = tracker.update([person], [], (23 if case == "gap" else 22) / 3, after)
+                expected = {1} if case in ("hidden", "lost_tail", "lost_start") else set()
+                self.assertEqual(set(result), expected)
+                if expected:
+                    self.assertEqual(tracker.pocket_recheck_slots(), 0)
+
     def test_rtsp_pocket_pose_preserves_next_sample_before_item_redetection(self):
         tracker = ArticleTracker(pocket_recovery=True, strict_concealment=True, recover_compressed=True)
         points = np.zeros((17, 3))
@@ -477,6 +672,7 @@ class ArticleContinuationTests(unittest.TestCase):
         self.assertFalse(tracker.waiting_for_pocket_observation(1.5))
 
     def test_rtsp_pocket_transfer_requires_matching_item_and_two_disappearance_observations(self):
+        # 양손을 번갈아 시작점으로 사용하고, 다른 물건과 여전히 보이는 상품이 사건으로 잡히지 않는지 확인한다.
         for first_wrist, same_item, remains in ((10, True, False), (9, True, False),
                                                 (10, False, False), (10, True, True)):
             with self.subTest(first_wrist=first_wrist, same_item=same_item, remains=remains):

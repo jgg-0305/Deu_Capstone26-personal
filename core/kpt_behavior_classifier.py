@@ -151,13 +151,16 @@ class TrackBehaviorBuffer:
                  max_missing: int = 30, max_gap: int = 3, *,
                  theft_confirmation_threshold: float | None = None,
                  verify_live_vandalism: bool = False, retry_missed_stride: bool = False,
-                 fast_theft_confirmation: bool = False):
+                 fast_theft_confirmation: bool = False, shared_model: nn.Module | None = None,
+                 max_source_gap_seconds: float = 0.):
         self.seq_len = seq_len
         self.stride = max(1, stride)
         self.retry_missed_stride = retry_missed_stride
         self._first_inference_count = seq_len + (-seq_len % self.stride)
         self._next_inference: dict[int, int] = {}
-        self._theft_confirmation_due: dict[int, tuple[int, float]] = {}
+        self._gap_probe: dict[int, tuple[int, float | None]] = {}
+        # 트랙별 다음 확인 슬롯, 직전 원시 점수, 반복 확인을 끝낼 슬롯.
+        self._theft_confirmation_due: dict[int, tuple[int, float, int]] = {}
         # 예측 확률 시간 스무딩 계수 (이전 EMA 가중치) — 깜빡임·순간 오탐 억제
         self.ema_alpha = ema_alpha
         # 스무딩된 이상행동 확률이 이 값 미만이면 정상으로 간주 (오경보 억제)
@@ -166,8 +169,11 @@ class TrackBehaviorBuffer:
             torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         )
 
-        self.model = self._build_and_load(model_path)
-        self.model.to(self.device).eval()
+        # 공유 중인 평가 모델에 .to()와 .eval()을 다시 호출하면 다른 채널의 추론과 겹칠 수 있다.
+        self.model = shared_model
+        if self.model is None:
+            self.model = self._build_and_load(model_path)
+            self.model.to(self.device).eval()
         # 새 체크포인트에는 시간 단위의 입력 규격이 들어 있다.
         # 상태 사전만 담은 이전 가중치는 호출 시마다 모으던 방식을 유지한다.
         self.input_config = getattr(self.model, "behavior_input_config", {})
@@ -209,8 +215,10 @@ class TrackBehaviorBuffer:
         self._pending_vandalism = set()
         self.max_missing = max_missing
         self.max_gap = max_gap
+        self.max_source_gap = min(max_missing, int(max_source_gap_seconds * (self.sample_fps or 0)))
         self._missing: dict[int, int] = {}
         self.reset_count = 0
+        self.recovered_source_gaps = 0
 
     @staticmethod
     def _build_and_load(path: str) -> nn.Module:
@@ -253,6 +261,7 @@ class TrackBehaviorBuffer:
 
     def update(self, tracks: list, kpt_map: dict, source_seconds=None, *, frame=None, features=None) -> dict:
         """tracks, kpt_map 을 받아 결과 딕셔너리를 반환·갱신한다."""
+        gap = 0
         if self.sample_fps is not None and source_seconds is not None:
             if not math.isfinite(source_seconds) or source_seconds < 0:
                 raise ValueError("영상 시간은 유효한 0 이상의 초 단위 값이어야 합니다.")
@@ -276,7 +285,16 @@ class TrackBehaviorBuffer:
                     for _ in range(gap):
                         self._advance([], {}, source_frame_missing=True)
             self._sample_index = index
-        return self._advance(tracks, kpt_map, frame=frame, features=features)
+        return self._advance(tracks, kpt_map, frame=frame, features=features, source_gap=gap)
+
+    # 도난 추가 확인이 진행 중일 때 다음 세 영상 슬롯을 RTSP 대기열에서 보호하도록 알린다.
+    def theft_recheck_slots(self):
+        # 첫 고신뢰 추론 이후 다음 확인까지 필요한 슬롯만 예약한다.
+        # 기준에 못 미친 후보와 이미 지난 예약은 대기열 우선권을 갖지 않는다.
+        regular = max((max(0, due - self._cnts[tid])
+                       for tid, (due, score, _) in self._theft_confirmation_due.items()
+                       if score >= self.confirmation_threshold), default=0)
+        return max(regular, int(any(score is not None for _, score in self._gap_probe.values())))
 
     def waiting_for_theft_confirmation(self, source_seconds):
         if not self._theft_confirmation_due or self._sample_index is None:
@@ -284,7 +302,8 @@ class TrackBehaviorBuffer:
         ahead = math.floor(source_seconds * self.sample_fps + 1e-6) - self._sample_index
         return 0 < ahead <= 3
 
-    def _advance(self, tracks: list, kpt_map: dict, *, frame=None, features=None, source_frame_missing=False) -> dict:
+    def _advance(self, tracks: list, kpt_map: dict, *, frame=None, features=None,
+                 source_frame_missing=False, source_gap=0) -> dict:
         observed_ids = set()
         for t in tracks:
             tid = t["track_id"]
@@ -294,8 +313,16 @@ class TrackBehaviorBuffer:
             if not t.get("observed", True) or not vec[:34].any():
                 continue
             observed_ids.add(tid)
-            if self._missing.get(tid, 0) > self.max_gap:
-                # 긴 가림 전후의 동작을 하나의 연속 시퀀스로 오인하지 않는다.
+            missing = self._missing.get(tid, 0)
+            # 같은 ID의 두 실측 사이가 전부 영상 시각의 빈 슬롯일 때만 관절 이력을 보존한다.
+            # 한 번이라도 분석한 화면에서 사람이나 관절이 사라졌다면 기존 가림 기준을 적용한다.
+            recovered = self.max_gap < missing == source_gap <= self.max_source_gap
+            if recovered:
+                # 빈 슬롯은 0으로 남겨 유효 관절 비율을 그대로 검사한다. 공백 전의 확률이나
+                # 도난 후보는 재사용하지 않고 새 실측에서만 다시 판정한다.
+                self._clear_predictions(tid)
+                self.recovered_source_gaps += 1
+            elif missing > self.max_gap:
                 self._forget(tid)
 
             if tid not in self._bufs:
@@ -312,6 +339,14 @@ class TrackBehaviorBuffer:
             count = self._cnts[tid]
             due = (count >= self._next_inference.get(tid, self._first_inference_count)
                    if self.retry_missed_stride else count % self.stride == 0)
+            if recovered and count // self.stride > (count - source_gap - 1) // self.stride:
+                due = True
+            # RTSP 전송·분석 지연으로 정기 추론 슬롯이 빠지면 첫 실측에서 한 번 보충한다.
+            # 보충 이후에도 원래 주기를 유지하고, 관측에서 인물이 사라지면 보충을 취소한다.
+            scheduled = count
+            if self.fast_theft_confirmation and not self.retry_missed_stride:
+                scheduled = self._next_inference.pop(tid, count)
+                due = due or scheduled < count
             early_check = self._theft_confirmation_due.get(tid)
             early_confirmation = False
             if early_check is not None and count >= early_check[0]:
@@ -321,8 +356,20 @@ class TrackBehaviorBuffer:
                 else:
                     recent = list(self._bufs[tid])[-(delayed + 3):]
                     early_confirmation = sum(bool(item.any()) for item in recent) >= 2
+            # 정기 추론 직전에 영상 두세 슬롯이 빠지면 공백 직후의 창에
+            # 새 동작이 충분히 담기지 않는다. 실측이 두 장 더 이어질 때만
+            # 다음 정기 추론 전 한 번 확인한다. 중간 공백이나 ID 변경은 제외한다.
+            if (due and self.fast_theft_confirmation and self.max_source_gap > 0
+                    and 2 <= source_gap == missing <= self.max_gap and self.stride > 3
+                    and count >= self._first_inference_count and count % self.stride == 0):
+                self._gap_probe[tid] = (count + 2, None)
+            probe_at, prior_probe = self._gap_probe.get(tid, (None, None))
+            probe = probe_at == count
+            if probe:
+                self._gap_probe.pop(tid)
+            probe = probe and early_check is None and tid not in self._confirmed_action and not due
             if (len(self._bufs[tid]) == self.seq_len
-                    and (due or early_confirmation)
+                    and (due or early_confirmation or probe)
                     and sum(bool(item.any()) for item in self._bufs[tid]) >= self.seq_len * 0.5):
                 probs = self._infer(self._bufs[tid])
                 if self.retry_missed_stride and due:
@@ -331,14 +378,27 @@ class TrackBehaviorBuffer:
                 self.inference_count += 1
                 raw_label = int(probs.argmax())
                 raw_score = float(probs[raw_label])
-                if early_confirmation and not due:
+                if probe:
+                    # 탐색 결과는 EMA와 표시 상태를 바꾸지 않는다. 바로 다음
+                    # 실측도 독립적으로 기준을 넘을 때만 확정 경로로 들어간다.
                     if raw_label == 6 and raw_score >= self.confirmation_threshold:
-                        previous_score = early_check[1]
-                        if previous_score >= self.confirmation_threshold:
+                        if prior_probe is None:
+                            self._gap_probe[tid] = (count + 1, raw_score)
+                        else:
+                            self.inference_origins[tid] = (self.inference_count, raw_label, raw_score)
+                            self._confirmed_action[tid] = (6, min(prior_probe, raw_score))
+                    continue
+                # 정기 추론과 별도로 실행된 확인은 도난 근거만 갱신한다. 기존 EMA와 다른 클래스 표시에는 반영하지 않는다.
+                if early_confirmation and not due:
+                    if raw_label == 6:
+                        _, previous_score, retry_until = early_check
+                        if min(raw_score, previous_score) >= self.confirmation_threshold:
                             self.inference_origins[tid] = (self.inference_count, raw_label, raw_score)
                             self._confirmed_action[tid] = (6, min(previous_score, raw_score))
-                        else:
-                            self._theft_confirmation_due[tid] = (count + 2, raw_score)
+                        elif (raw_score >= self.confirmation_threshold
+                              or (previous_score < self.confirmation_threshold and count < retry_until)):
+                            # 도난이 계속 최상위인 동안 정기 추론 사이의 짧은 구간만 확인한다.
+                            self._theft_confirmation_due[tid] = (count + 1, raw_score, retry_until)
                     continue
                 self.inference_origins[tid] = (self.inference_count, raw_label, raw_score)
                 # 시간 EMA 스무딩 — 단발성 오탐·라벨 깜빡임 억제
@@ -359,6 +419,9 @@ class TrackBehaviorBuffer:
                 if self.confirmation_threshold is not None:
                     previous_label, previous_score = self._previous_raw_action.get(tid, (None, 0.))
                     self._previous_raw_action[tid] = (raw_label, raw_score)
+                    # 정기 추론과 추가 확인이 같은 슬롯에 도착하면 직전 추가 확인의 증거도 사용한다.
+                    if raw_label == 6 and early_confirmation and early_check[1] >= self.confirmation_threshold:
+                        previous_label, previous_score = 6, early_check[1]
                     confirmed_score = min(previous_score, raw_score)
                     if (self.verify_live_vandalism and cls == 2
                             and (raw_label != 2 or previous_label != 2 or confirmed_score < self.confirmation_threshold)):
@@ -369,17 +432,18 @@ class TrackBehaviorBuffer:
                             and (raw_label != 5 or _observed_low_reach(self._bufs[tid], 2 * self.stride - 1))
                             and (raw_label != 7 or _near_another_person(t, tracks))):
                         self._confirmed_action[tid] = (raw_label, confirmed_score)
-                    # 첫 고신뢰 도난 후보만 새 관측 세 개 뒤에 한 번 더 확인한다.
+                    # 지연 보충 추론도 원래의 확인 시각을 지킨다. 이미 지난 경우라도
+                    # 같은 프레임을 두 번 세지 않고 반드시 다음 실측을 기다린다.
                     if (self.fast_theft_confirmation and due and self.stride > 3
                             and raw_label == 6 and raw_score >= self.confirmation_threshold
                             and cls == 0 and tid not in self._confirmed_action):
-                        self._theft_confirmation_due[tid] = (count + 3, raw_score)
+                        self._theft_confirmation_due[tid] = (max(count + 1, scheduled + 3),
+                                                             raw_score, scheduled + self.stride)
                     elif (self.fast_theft_confirmation and due and self.stride > 3
-                          and previous_label == raw_label == 6 and cls == 0
-                          and self.confirmation_threshold - .05 <= min(previous_score, raw_score)
-                          and raw_score < self.confirmation_threshold):
-                        # 연속 후보가 기준에 가까우면 정기 추론 사이의 새 관측도 평가한다.
-                        self._theft_confirmation_due[tid] = (count + 1, raw_score)
+                          and raw_label == 6 and cls == 0
+                          and self.confirmation_threshold - .08 <= raw_score < self.confirmation_threshold):
+                        # 도난 후보가 기준에 가까워지면 다음 실측을 검사한다. 후보 점수는 일정에만 사용한다.
+                        self._theft_confirmation_due[tid] = (count + 1, raw_score, count + self.stride)
                 if self.arson_specialist is not None:
                     specialist = self._infer_model(self._bufs[tid], self.arson_specialist)
                     previous = self._arson_probs.get(tid)
@@ -397,6 +461,7 @@ class TrackBehaviorBuffer:
         # 실제로 관찰하지 못한 시점에는 새 행동 판정이나 사건을 생성하지 않는다.
         for tid in list(self._bufs):
             if tid not in observed_ids:
+                self._gap_probe.pop(tid, None)
                 self._confirmed_action.pop(tid, None)
                 missing = self._missing[tid] = self._missing.get(tid, 0) + 1
                 label, score = self._previous_raw_action.get(tid, (None, 0.))
@@ -412,13 +477,17 @@ class TrackBehaviorBuffer:
                 else:
                     self._bufs[tid].append(np.zeros(self.feature_size, dtype=np.float32))
                     self._cnts[tid] += 1
+                    if self.fast_theft_confirmation and not self.retry_missed_stride:
+                        if not source_frame_missing or missing > self.max_gap:
+                            self._next_inference.pop(tid, None)
+                        elif self._cnts[tid] >= self._first_inference_count and self._cnts[tid] % self.stride == 0:
+                            self._next_inference[tid] = self._cnts[tid]
 
         return {tid: self._confirmed_action.get(tid, value) for tid, value in self._results.items()
                 if tid in observed_ids and sum(bool(item.any()) for item in self._bufs[tid]) >= self.seq_len * 0.5}
 
-    def _forget(self, tid):
-        self._bufs.pop(tid, None)
-        self._cnts.pop(tid, None)
+    def _clear_predictions(self, tid):
+        self._gap_probe.pop(tid, None)
         self._next_inference.pop(tid, None)
         self._theft_confirmation_due.pop(tid, None)
         self._probs.pop(tid, None)
@@ -428,6 +497,11 @@ class TrackBehaviorBuffer:
         self._confirmed_action.pop(tid, None)
         self._pending_vandalism.discard(tid)
         self.inference_origins.pop(tid, None)
+
+    def _forget(self, tid):
+        self._clear_predictions(tid)
+        self._bufs.pop(tid, None)
+        self._cnts.pop(tid, None)
         self._missing.pop(tid, None)
         self.reset_count += 1
 

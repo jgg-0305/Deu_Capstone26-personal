@@ -17,6 +17,7 @@ class PoseBatchTests(unittest.TestCase):
             (int(frame[0, 0]), confidence, resolution) for frame in frames
         ]
         batcher = PoseBatcher(detector, wait_seconds=.10)
+        # 요청 네 개를 동시에 보내고, 신뢰도와 입력 모양이 같은 두 개만 묶이는지 확인한다.
         start = Barrier(4)
 
         def detect(value, confidence, dimension):

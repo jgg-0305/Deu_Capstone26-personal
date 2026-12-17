@@ -3,6 +3,7 @@
 """
 from dataclasses import dataclass
 from math import hypot
+from threading import Lock
 
 import cv2
 import numpy as np
@@ -17,6 +18,24 @@ def wrist_roi(wrist, elbow, scale, width, height):
     return max(0, int(x)-radius), max(0, int(y)-radius), min(width, int(x)+radius), min(height, int(y)+radius)
 
 
+def bright_regions(frame, point, scale):
+    """색상으로 구분하기 어려운 작은 물건에서 손의 이동을 따라가는 밝은 부분을 찾는다."""
+    x, y = map(int, point)
+    radius = max(12, round(.10 * scale))
+    left, top = max(0, x - radius), max(0, y - radius)
+    right, bottom = min(frame.shape[1], x + radius), min(frame.shape[0], y + radius)
+    if left >= right or top >= bottom:
+        return
+    gray = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+    _, _, stats, centers = cv2.connectedComponentsWithStats((gray >= 160).astype(np.uint8))
+    for (u, v, width, height, area), (cx, cy) in zip(stats[1:], centers[1:]):
+        pos = (cx + left, cy + top)
+        if (0 < u and u + width < right - left and 0 < v and v + height < bottom - top
+                and max(24, .0002 * scale**2) <= area <= .003 * scale**2
+                and .33 <= width / height <= 3 and hypot(pos[0] - point[0], pos[1] - point[1]) <= .07 * scale):
+            yield pos, int(area)
+
+
 def article_appearance(frame, box):
     x1, y1, x2, y2 = map(int, box)
     crop = frame[y1:y2, x1:x2]
@@ -25,6 +44,17 @@ def article_appearance(frame, box):
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     histogram = cv2.calcHist([hsv], [0, 1], None, [8, 4], [0, 180, 0, 256]).flatten()
     return histogram / max(1., float(histogram.sum()))
+
+
+@dataclass
+class PocketRecheck:
+    """멀리서 들고 오던 상품이 주머니 앞에 다시 보인 연속 실측. 기존 상품의 검출 횟수와 구별한다."""
+    slot: int
+    box: tuple
+    wrist: tuple
+    appearance: np.ndarray
+    observations: int = 1
+    missing: int = 0
 
 
 @dataclass
@@ -55,6 +85,72 @@ class Carry:
     transferred: bool = False
     pocket_misses: int = 0
     pocket_hip: tuple | None = None
+    recheck: PocketRecheck | None = None
+
+
+def _recheck_at_pocket(state, detections, used, slot, wrist, hip, scale, frame):
+    """손에 가려진 작은 재검출은 세 번 연속 일치한 뒤에만 사라짐을 검사한다."""
+    prior = state.recheck
+    state.recheck = None
+    if prior is not None and slot != prior.slot + 1:
+        return False
+    x, y = wrist
+    original = state.observed_box
+    area = (original[2] - original[0]) * (original[3] - original[1])
+    for index, (box, score, appearance) in enumerate(detections):
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        if hypot(cx - x, cy - y) > .10 * scale or hypot(cx - hip[0], cy - hip[1]) > .13 * scale:
+            continue
+        # 다른 손이 차지한 검출을 가져오거나, 주머니에 여전히 보이는 물건을 소실로 세지 않는다.
+        if index in used or (prior is not None and prior.missing):
+            return False
+        # 마지막 프레임은 상품이 돌아가거나 가려져 색 분포가 달라질 수 있다.
+        # 일반 재연결과 같이 누적 외관도 대조하고, 상품 자체가 골반 쪽으로 왔는지 확인한다.
+        visual = min(cv2.compareHist(reference, appearance, cv2.HISTCMP_BHATTACHARYYA)
+                     for reference in (state.appearance, state.last_appearance))
+        if (score < (.32 if prior is None else .25)
+                or hypot(cx - state.origin[0], cy - state.origin[1]) < .20 * scale
+                or state.maximum_item_hip_distance - hypot(cx - hip[0], cy - hip[1]) / scale < .16
+                or not .25 * area <= (box[2] - box[0]) * (box[3] - box[1]) <= 2 * area
+                or visual > .55):
+            return False
+        # 이동 초반의 실측이 적으면 주머니에서 다시 검출한 위치까지 대조한다.
+        # 마지막 상품 상자를 같은 손목의 실제 이동량만큼 옮겼을 때 일치해야 한다.
+        if prior is None and state.distance < .12:
+            dx, dy = x - state.observed_wrist[0], y - state.observed_wrist[1]
+            predicted_x = (original[0] + original[2]) / 2 + dx
+            predicted_y = (original[1] + original[3]) / 2 + dy
+            if hypot(dx, dy) < .20 * scale or hypot(cx - predicted_x, cy - predicted_y) > .12 * scale:
+                return False
+        if prior is not None:
+            dx = cx - (prior.box[0] + prior.box[2]) / 2
+            dy = cy - (prior.box[1] + prior.box[3]) / 2
+            if (hypot(dx - (x - prior.wrist[0]), dy - (y - prior.wrist[1])) > .08 * scale
+                    or cv2.compareHist(prior.appearance, appearance, cv2.HISTCMP_BHATTACHARYYA) > .40):
+                return False
+        state.recheck = PocketRecheck(slot, box, wrist, appearance, prior.observations + 1 if prior else 1)
+        used.add(index)
+        return False
+    if prior is None or prior.observations < 3:
+        return False
+    # 손에 그대로 들려 있거나 그 자리에 내려놓은 상품은 검출기 누락으로 처리한다.
+    dx, dy = x - prior.wrist[0], y - prior.wrist[1]
+    left, top, right, bottom = prior.box
+    shifted = left + dx, top + dy, right + dx, bottom + dy
+    for box, minimum_change in ((shifted, .45), (prior.box, .20)):
+        if not (0 <= box[0] < box[2] <= frame.shape[1] and 0 <= box[1] < box[3] <= frame.shape[0]):
+            return False
+        current = article_appearance(frame, box)
+        if current is None:
+            return False
+        if cv2.compareHist(prior.appearance, current, cv2.HISTCMP_BHATTACHARYYA) < minimum_change:
+            prior.missing = 0
+            break
+    else:
+        prior.missing += 1
+    prior.slot = slot
+    state.recheck = prior
+    return prior.missing >= 2
 
 
 def follow_box(previous_gray, gray, box, wrist_delta, scale):
@@ -77,6 +173,7 @@ def follow_box(previous_gray, gray, box, wrist_delta, scale):
     new, status1, _ = cv2.calcOpticalFlowPyrLK(previous_gray, gray, old, predicted.copy(), **options)
     if new is None:
         return None
+    # 현재 프레임에서 이전 위치로 역추적해 왕복 오차가 큰 특징점을 제외한다.
     back, status2, _ = cv2.calcOpticalFlowPyrLK(gray, previous_gray, new, old.copy(), **options)
     if back is None:
         return None
@@ -113,10 +210,20 @@ class ArticleTracker:
         self.reacquired_tracks = 0
         self.trace = None
         self.pocket_pose_until = -1.
+        self.extended_wrists = set()
+        self.pickup_until_slot = -1
 
     def needs_frame(self, now):
         return self.slot != int(now * 3 + 1e-6)
 
+    def pocket_recheck_slots(self):
+        """다음 프레임 분석 중에도 보존할 연속 실측 수. 한 번 더 보이는 경우 한 슬롯을 더 둔다."""
+        checks = (state.recheck for state in self.tracks.values() if state.recheck is not None)
+        remaining = max((max(0, 3 - check.observations) + (2 - check.missing) + int(not check.missing)
+                         for check in checks if check.slot == self.slot), default=0)
+        return max(remaining, self.pickup_until_slot - self.slot) if self.slot is not None else 0
+
+    # 두 손 사이 이동이나 주머니 주변 재관측이 진행 중이면 이어지는 분석 슬롯에 우선권을 준다.
     def waiting_for_pocket_observation(self, now):
         return self.recover_compressed and (
             now <= self.pocket_pose_until or any(
@@ -132,6 +239,8 @@ class ArticleTracker:
         self.slot = None
         self.gray = None
         self.pocket_pose_until = -1.
+        self.extended_wrists.clear()
+        self.pickup_until_slot = -1
         self.trace = None
 
     def wrist_estimates(self, tracks, now, shape):
@@ -167,6 +276,8 @@ class ArticleTracker:
         if self.slot == slot:
             return dict(self.active)
         consecutive = self.slot is not None and slot == self.slot+1
+        prior_reaches = self.extended_wrists if consecutive else ()
+        self.extended_wrists = set()
         self.slot = slot
         previous_gray = self.gray if consecutive else None
         # 이어 갈 상품이나 새 검출이 있을 때만 다음 광학 흐름 계산에 쓸 영상을 만든다.
@@ -187,10 +298,15 @@ class ArticleTracker:
                          if track.get('observed', True) and track.get('keypoints') is not None
                          for wrist in (9, 10) if track['keypoints'][wrist, 2] >= .55} if strict_pocket else set()
         previous_keys = set(self.tracks)
+        # 만료 직전에 주머니 재검사가 시작됐다면 나머지 두 실측과 가림 검사를 마칠
+        # 시간만 허용한다. 슬롯이 끊기면 연장하지 않고 새 검사는 원래 기한 안에서만 시작한다.
         self.tracks = {key: state for key, state in self.tracks.items()
                        if now - state.last <= 1.34 or
                        (key in visible_hands and state.hits >= carry_minimum and state.last_item_hip_distance is not None
-                        and state.last_item_hip_distance >= .23 and now - state.last <= carry_deadline)}
+                        and state.last_item_hip_distance >= .23
+                        and (now - state.last <= carry_deadline or (
+                            state.recheck is not None and state.recheck.slot == slot - 1
+                            and now - state.last <= carry_deadline + 2.)))}
         expired = sorted(previous_keys - self.tracks.keys())[:32]
         recovery_hits = 2 if self.continuous_carry else 3
         recovery_gap = .50 if self.continuous_carry else .70
@@ -211,6 +327,12 @@ class ArticleTracker:
                 x, y = pts[wrist, :2]
                 hip_distance = hypot(x-pts[hip, 0], y-pts[hip, 1])/scale if pts[hip, 2] >= .3 else None
                 hip_center = pts[hip, :2] if hip_distance is not None else None
+                # 손을 거두는 동안 분석이 한꺼번에 밀리면 상품을 추적하기도 전에 사람 ID가 바뀐다.
+                # 직전 슬롯에 멀리 뻗었던 같은 손의 관절이 두 번 모두 뚜렷할 때만 확인한다.
+                reliable_arm = recover_compressed and min(pts[wrist, 2], pts[hip, 2]) >= .85
+                if reliable_arm and hip_distance >= .40:
+                    self.extended_wrists.add(key)
+                withdrawing = reliable_arm and key in prior_reaches and .20 <= hip_distance <= .35
                 other_wrist = 19 - wrist
                 other_key = (tid, other_wrist)
                 hands_met = (pts[wrist, 2] >= .70 and pts[other_wrist, 2] >= .70
@@ -226,6 +348,11 @@ class ArticleTracker:
                     cx, cy = (box[0]+box[2])/2, (box[1]+box[3])/2
                     offset = ((cx-x)/scale, (cy-y)/scale)
                     distance = hypot(*offset)
+                    # 두 영역에서 일치한 상품이 손 근처로 따라오면 초기 실측을 받을 시간을 확보한다.
+                    # 대기열의 우선순위만 바꾸며 상품 연결·경보에 필요한 실측 횟수에는 더하지 않는다.
+                    if (withdrawing and distance <= .13 and score >= .30
+                            and 'regular' in source_views and 'compact' in source_views):
+                        self.pickup_until_slot = slot + 5
                     # 두 손이 가까웠던 실제 상품 관측을 골반 쪽의 작은 재검출과 연결한다.
                     for previous_key in (key, other_key) if recover_compressed else ():
                         previous = self.tracks.get(previous_key)
@@ -383,6 +510,7 @@ class ArticleTracker:
                     continue
                 if state.bridge_frames:
                     self.reacquired_tracks += 1
+                state.recheck = None
                 state.offset, state.last = offset, now
                 state.box, state.wrist = box, (x,y)
                 state.box_slot = slot
@@ -421,6 +549,22 @@ class ArticleTracker:
                 state.pocket_misses = 0
                 self.weak_bridged_frames += 1
             elif state:
+                # 장시간 검출이 끊겨도 같은 손에서 멀리 이동한 상품의 마지막 실측은 남아 있다.
+                # 일반 재연결을 통과하지 못한 경우에만 짧은 연속 관측으로 별도 검증한다.
+                if (recover_compressed and frame is not None and not state.transferred
+                        and near_hip and state.hits >= carry_minimum and state.distance >= .08
+                        and now - state.last > 1.34):
+                    if _recheck_at_pocket(state, detections, used, slot, (x, y), hip_center, scale, frame):
+                        self.active[key[0]] = self.conventional_active[key[0]] = now + 2.
+                        self.tracks.pop(key)
+                        trace.update(result="confirmed", pocket_recheck=True)
+                        continue
+                    if state.recheck is not None:
+                        trace.update(result="pocket_recheck", observations=state.recheck.observations,
+                                     disappearance_observations=state.recheck.missing)
+                        continue
+                else:
+                    state.recheck = None
                 if state.transferred:
                     # 확인한 상품이 주머니 근처에서 사라진 뒤 실제 관측을 두 번 요구한다.
                     if near_hip and state.pocket_hip is not None and .30 <= now - state.last <= 1.34:
@@ -540,6 +684,7 @@ class ArticleDetector:
         self.device = 0 if torch.cuda.is_available() else 'cpu'
         self.size = int(self.model.overrides.get('imgsz',160))
         self.fast_precision = fp16_predict_options()
+        self._warmup_lock = Lock()
 
     def detect(self, frame, tracks, *, compact=False):
         return self.detect_batch([frame], [tracks], compact=compact)[0]
@@ -549,13 +694,23 @@ class ArticleDetector:
         return self._detect_views(frames, tracks_per_frame, views)[compact]
 
     def warmup_live(self):
-        if self.device == 0:
+        if self.device == "mps":
+            # Metal은 같은 해상도라도 묶음 크기가 달라지면 첫 실행이 길어진다.
+            # 한 사람의 손목 한쪽·양쪽에서 쓰는 세 배율과 재검출 영역만 예열한다.
+            # 여러 명이 동시에 보이는 경우까지 큰 임시 버퍼를 미리 할당하지 않는다.
+            with self._warmup_lock:
+                if self.model.predictor is None:
+                    crop = np.zeros((self.size, self.size, 3), dtype=np.uint8)
+                    for count in (1, 2, 3, 6):
+                        self._predict([crop] * count, fast=True)
+        elif self.device == 0:
             crop = np.zeros((self.size, self.size, 3), dtype=np.uint8)
             self._predict([crop] * 6, fast=True)
 
-    def detect_with_compact_views(self, frame, tracks):
+    # 손목 주변을 여러 배율로 보고, 기본 검출과 근접 검출을 구분해 후속 추적에 넘긴다.
+    def detect_with_compact_views(self, frame, tracks, *, near_transfer=False):
         views = ((False, 1.), (True, .60), (True, .55))
-        result = self._detect_views([frame], [tracks], views, fast=True)
+        result = self._detect_views([frame], [tracks], views, fast=True, near_transfer=near_transfer)
         return result[False][0], result[True][0]
 
     def recover_near_wrist(self, frame, estimates, detections):
@@ -597,11 +752,12 @@ class ArticleDetector:
                     recovered.append((box, score, appearance))
         return recovered
 
-    def _detect_views(self, frames, tracks_per_frame, views, *, fast=False):
+    def _detect_views(self, frames, tracks_per_frame, views, *, fast=False, near_transfer=False):
         from core.detector import detection_rows
 
         rois = {}
         view_order = {}
+        detail_views = {}
         # 프레임과 경계가 완전히 같은 영역은 한 번만 추론한다. 각 보기의 결과는 따로 유지한다.
         for i, (frame, tracks) in enumerate(zip(frames, tracks_per_frame)):
             h, w = frame.shape[:2]
@@ -613,13 +769,31 @@ class ArticleDetector:
                 for wrist, elbow in ((9, 7), (10, 8)):
                     if pts[wrist, 2] < .3:
                         continue
+                    # 팔을 뻗은 손끝에 작은 밝은 영역이 있을 때만 두 번째 근접 영역을
+                    # 손끝으로 옮긴다. 모델 입력 개수와 일반·첫 번째 근접 영역은 유지한다.
+                    focus = None
+                    if near_transfer:
+                        hand, joint, hip = pts[wrist], pts[elbow], pts[wrist + 2]
+                        if (min(hand[2], joint[2], hip[2]) >= .85
+                                and hypot(*(hand[:2] - hip[:2])) >= .30 * scale):
+                            point = hand[:2] + .35 * (hand[:2] - joint[:2])
+                            if any(bright_regions(frame, point, scale)):
+                                focus = point
                     for compact, radius_factor in views:
-                        elbow_point = pts[elbow] if not compact and pts[elbow, 2] >= .3 else None
-                        box = wrist_roi(pts[wrist], elbow_point, scale * radius_factor, w, h)
+                        detail = focus is not None and compact and radius_factor == .55
+                        if detail:
+                            box = wrist_roi(focus, None, scale * .30, w, h)
+                        else:
+                            elbow_point = pts[elbow] if not compact and pts[elbow, 2] >= .3 else None
+                            box = wrist_roi(pts[wrist], elbow_point, scale * radius_factor, w, h)
                         left, top, right, bottom = box
                         if right-left < 16 or bottom-top < 16:
                             continue
                         roi = (i, box)
+                        if detail and roi not in rois:
+                            detail_views[roi] = (focus, scale)
+                        elif not detail:
+                            detail_views.pop(roi, None)
                         rois.setdefault(roi, len(rois))
                         view_order.setdefault((compact, roi), None)
         all_boxes = {compact: [[] for _ in frames] for compact, _ in views}
@@ -633,6 +807,12 @@ class ArticleDetector:
             sx, sy = (right-left)/self.size, (bottom-top)/self.size
             for x1, y1, x2, y2, score, _ in predictions[rois[roi]]:
                 box = (left+sx*x1, top+sy*y1, left+sx*x2, top+sy*y2)
+                if roi in detail_views:
+                    # 확대 영역 가장자리의 진열대나 화면이 새 상품 추적으로 이어지지 않게 한다.
+                    point, scale = detail_views[roi]
+                    if (score < .42 or max(box[2]-box[0], box[3]-box[1]) > .10 * scale
+                            or hypot((box[0]+box[2])/2-point[0], (box[1]+box[3])/2-point[1]) > .08 * scale):
+                        continue
                 all_boxes[compact][i].append((box, score))
         for groups in all_boxes.values():
             for i, (frame, boxes) in enumerate(zip(frames, groups)):
@@ -647,7 +827,10 @@ class ArticleDetector:
         return all_boxes
 
     def _predict(self, crops, *, fast):
-        from core.detector import predict_yolo
+        from core.detector import predict_metal_detection, predict_yolo
+
+        if fast and self.device == "mps":
+            return predict_metal_detection(self.model, crops, conf=.25, imgsz=self.size)
 
         precision = self.fast_precision if fast and self.device == 0 else {}
         return predict_yolo(self.model, crops, imgsz=self.size, conf=.25, device=self.device,
@@ -666,6 +849,7 @@ def merge_article_views(regular, compact):
     views = []
     observations = [(item, view) for view, items in (("regular", regular), ("compact", compact))
                     for item in items]
+    # 신뢰도가 높은 검출을 대표로 두고, 같은 상품이 확인된 검출 범위는 별도 집합으로 남긴다.
     for item, view in sorted(observations, key=lambda row: row[0][1], reverse=True):
         box, _, appearance = item
         for i, (other, _, reference) in enumerate(detections):
@@ -723,6 +907,7 @@ class RepeatedPocketMotion:
                 x, y = (hand[:2] - hip) / scale
                 if abs(x) >= .29 and abs(y) <= .16:
                     self.reaches[key] = (slot, observations + 1 if slot - previous_slot <= 2 else 1)
+                # 바깥쪽으로 뻗은 손이 연속으로 관측된 뒤, 몸 쪽으로 돌아온 손 근처에서 상품이 보이면 새 동작으로 기록한다.
                 elif observations >= 2 and hypot(x, y) <= .16 and any(
                     score >= .35 and hypot((box[0] + box[2]) / 2 - hand[0],
                                            (box[1] + box[3]) / 2 - hand[1]) <= .12 * scale
@@ -761,20 +946,28 @@ class SmokingMotionEvidence:
         return self.confirmed_at.keys()
 
 
-def applicable_article_evidence(predictions, candidates, tracks, *, bag_suspects=()):
+def applicable_article_evidence(predictions, candidates, tracks, *, bag_suspects=(),
+                                supported_smoking=None, conventional_active=()):
     """상품 은닉 후보를 반영할 때 흡연 이외의 이상행동 예측은 유지한다."""
     applicable = set()
     for track in tracks:
         tid = track['track_id']
         if tid not in candidates:
             continue
-        label = predictions.get(tid, (0, 0))[0]
+        label, score = predictions.get(tid, (0, 0))
         if label not in (0, 4) and (label != 6 or tid not in bag_suspects):
             continue
         # 은닉 경보는 잠시 유지된다. 이때 새롭게 관측된 손과 얼굴의 근접 동작은
         # 은닉 경보와 동시에 나타날 수 있으며 흡연 추론의 근거가 된다.
-        if label == 4 and hand_near_face(track):
-            continue
+        if label == 4:
+            if hand_near_face(track):
+                continue
+            # RTSP에서는 이전 흡연 점수가 남더라도 최근 흡연 동작이 없고 상품 이동과
+            # 가림이 별도로 확인된 경우에만 확정 경보를 살린다. 파일 분석은 기존대로 둔다.
+            if supported_smoking is not None and score >= .75 and (
+                tid in supported_smoking or (tid not in conventional_active and tid not in bag_suspects)
+            ):
+                continue
         applicable.add(tid)
     return applicable
 

@@ -30,6 +30,7 @@ class SharedRtspTests(unittest.TestCase):
         self.assertIs(frame.analysis_payload(), raw)
 
     def test_planar_transport_recreates_the_original_bgr_pixels(self):
+        # 패딩이 생기는 너비와 FHD 너비를 모두 사용해, 두 YUV 전송 경로의 BGR 복원 결과를 비교한다.
         height = 12
         for width, (colorspace, color_range) in product((66, 1920), ((1, 1), (5, 2))):
             with self.subTest(width=width, colorspace=colorspace, color_range=color_range):
@@ -60,6 +61,7 @@ class SharedRtspTests(unittest.TestCase):
         self.assertFalse(cadence.take(1350))
 
     def test_rtsp_preview_keeps_the_latest_image_without_replacing_the_analysis_sample(self):
+        # 15 FPS의 일곱 번째 프레임이 도착하면 미리보기는 최신 장을, 3 FPS 분석은 직전 선택 장을 읽는다.
         images = [av.VideoFrame(64, 48, "yuv420p") for _ in range(7)]
         for index, image in enumerate(images):
             image.pts, image.time_base = index, Fraction(1, 15)

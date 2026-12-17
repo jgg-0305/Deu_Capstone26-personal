@@ -30,6 +30,7 @@ REDIS_CONTAINER = "deu-cctv-redis"
 REDIS_CONTAINER_LABEL = "deu-cctv.role=status-cache"
 
 
+# 프로세스의 기동 여부 대신 실제 Redis 연결과 PING 응답으로 사용 가능 상태를 확인한다.
 def redis_ready(url):
     try:
         with Redis.from_url(url, socket_timeout=.3, socket_connect_timeout=.3, retry=Retry(NoBackoff(), 0)) as client:
@@ -54,6 +55,7 @@ def start_local_redis():
             )
             if existing.returncode:
                 return False
+            # 이름과 프로젝트 라벨을 함께 확인한 기존 컨테이너만 다시 시작한다.
             if existing.stdout.strip() == REDIS_CONTAINER:
                 return subprocess.run([*command, "start", REDIS_CONTAINER], timeout=20, check=False).returncode == 0
             print("관제 상태 캐시용 Redis 컨테이너를 준비합니다.", flush=True)
@@ -69,6 +71,7 @@ def start_local_redis():
 
 
 def configure_status_cache(env, disabled):
+    # --no-redis는 부모가 전달한 URL도 자식 프로세스 환경에서 제거한다.
     if disabled:
         env.pop("CCTV_REDIS_URL", None)
         return
@@ -79,6 +82,8 @@ def configure_status_cache(env, disabled):
         return
     env["CCTV_REDIS_URL"] = url
     ready = redis_ready(url)
+    # 로컬 기본 포트에 연결할 때만 Redis 서비스의 자동 기동을 시도한다.
+    # 응답이 지연되어도 짧게만 기다리고, 이후에는 API의 파일 조회 경로에 맡긴다.
     if not ready and url.startswith("redis://127.0.0.1:6379/") and start_local_redis():
         deadline = time.monotonic() + 5
         while not ready and time.monotonic() < deadline:

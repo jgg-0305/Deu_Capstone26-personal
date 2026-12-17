@@ -30,6 +30,7 @@ def database_url():
     return dsn
 
 
+# 관리 명령과 연결 풀이 없는 API 실행 경로에서는 독립적인 DB 연결을 연다.
 def connect():
     return psycopg.connect(database_url(), row_factory=dict_row, connect_timeout=5)
 
@@ -44,6 +45,7 @@ def api_connections():
         # 설정이 빠져도 API는 기동하고 DB 요청에서 기존 안내를 반환한다.
         yield
         return
+    # 관제 조회마다 새로 연결하는 비용을 줄이고, 동시 요청이 많아도 DB 연결 수는 제한한다.
     with ConnectionPool(dsn, kwargs={"row_factory": dict_row, "connect_timeout": 5},
                         min_size=2, max_size=12, timeout=3, open=False) as pool:
         _api_pool = pool
@@ -53,6 +55,7 @@ def api_connections():
             _api_pool = None
 
 
+# 요청이 끝나면 커넥션 컨텍스트가 트랜잭션을 마무리하고 연결을 반환하거나 닫는다.
 @contextmanager
 def api_connection():
     if _api_pool is None:

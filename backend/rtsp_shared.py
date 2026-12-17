@@ -53,6 +53,7 @@ class Frame:
         # 행에 패딩이 있으면 기존과 같은 연속된 YUV 배열로 옮긴다.
         return header, memoryview(image.to_ndarray()).cast("B").toreadonly()
 
+    # 연속 바이트가 필요한 호출에는 헤더와 평면을 묶어서 반환한다. 스트리밍은 analysis_parts를 직접 사용한다.
     def analysis_payload(self):
         parts = self.analysis_parts()
         return parts[0] if len(parts) == 1 else b"".join(parts)
@@ -211,6 +212,7 @@ class Source:
                 with self.condition:
                     self.sequence += 1
                     frame = Frame(self.sequence, self.generation, pts, monotonic(), image)
+                    # 미리보기는 최신 FHD 한 장만 보관한다. 분석 슬롯에서 선택한 프레임은 별도로 둔다.
                     self.preview_frame = frame
                     if analysis.take(pts):
                         self.analysis_frame = frame
@@ -228,6 +230,7 @@ class Source:
                 return frame
             return None
 
+    # 분석 소비자가 직전에 받은 시퀀스를 건너뛰고, 수신 시각이 아직 유효한 표본만 반환한다.
     def next_analysis_frame(self, sequence):
         with self.condition:
             def ready():

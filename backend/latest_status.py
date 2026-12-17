@@ -13,6 +13,7 @@ from redis.retry import Retry
 
 from backend.analysis_media import frame_path, read_snapshot
 
+# 이미지와 상세 진단을 빼고 관제 카드와 통계에 필요한 값만 요약에 담는다.
 STATUS_FIELDS = (
     "run_id", "updated_at_ms", "phase", "pose_model", "behavior_model", "frame_count",
     "total_frames", "pose_count", "inference_count", "fps", "source_fps", "scene",
@@ -37,6 +38,7 @@ def snapshot_version(camera_id):
         stat = frame_path(camera_id, "analysis.json").stat()
     except OSError:
         return None
+    # 스냅샷은 같은 경로에서 원자적으로 교체되므로 inode와 수정 시각 등을 함께 비교한다.
     return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
 
 
@@ -53,6 +55,8 @@ def read_statuses(rows, image_ids, cache=None):
             pending[camera_id] = run_id
     if not pending:
         return statuses
+    # 이미지를 요청한 채널은 원본을 사용하고, 나머지 채널의 요약만 한꺼번에 조회한다.
+    # Redis 장애 직후에는 재접속을 잠시 미루고 파일에서 동일한 요약을 만든다.
     if cache is None or monotonic() < cache.retry_at:
         statuses.update((camera_id, summary(read_snapshot(camera_id, run_id)))
                         for camera_id, run_id in pending.items())
@@ -75,6 +79,8 @@ class LatestStatusCache:
         failed = False
         if keys:
             try:
+                # 카메라와 분석 실행 ID마다 키를 분리하고, 한 번의 요청으로 모든 후보를 읽는다.
+                # 키가 있어도 현재 파일 버전과 실행 ID가 일치해야 유효한 캐시로 본다.
                 values = self.client.mget(list(keys.values()))
                 for camera_id, value in zip(keys, values):
                     if value is not None:
@@ -96,6 +102,7 @@ class LatestStatusCache:
                 updates.append((keys[camera_id], json.dumps((versions[camera_id], state))))
         if updates:
             try:
+                # 카메라별 캐시 쓰기는 독립적이다. 왕복은 한 번으로 줄이고 사용하지 않는 키는 짧은 TTL로 정리한다.
                 with self.client.pipeline(transaction=False) as pipeline:
                     for key, value in updates:
                         pipeline.set(key, value, ex=10)
@@ -112,6 +119,7 @@ def latest_status_cache():
         yield None
         return
     try:
+        # 캐시 응답을 기다리느라 관제 화면 폴링이 지연되지 않도록 연결과 읽기에 짧은 제한을 둔다.
         client = Redis.from_url(url, socket_timeout=0.05, socket_connect_timeout=0.05,
                                 max_connections=16, retry=Retry(NoBackoff(), 0))
     except (RedisError, ValueError):

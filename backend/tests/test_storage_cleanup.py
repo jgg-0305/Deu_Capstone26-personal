@@ -24,7 +24,7 @@ from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
 
 from backend.api import app, database, resume_rtsp
-from backend.latest_status import LatestStatusCache
+from backend.latest_status import LatestStatusCache, snapshot_version
 from redis.exceptions import ConnectionError as RedisConnectionError
 from backend.behavior_upload import bundled_behavior_artifact
 from backend.kakao_notify import deliver_next, message
@@ -85,6 +85,22 @@ class StorageCleanupTests(unittest.TestCase):
                        (user, hashlib.sha256(token.encode()).hexdigest()))
         return user, token
 
+    def test_batch_snapshot_preserves_json_for_preview_cached_summary_and_missing_file(self):
+        preview, cached, missing = self.source(), self.source(), self.source()
+        full = {"run_id": preview["run"], "image": "preview", "phase": "분석 중",
+                "people": [{"points": [[.2, .3, .9]], "observed": True, "label": None}]}
+        (self.folder / f"{preview['camera']}.analysis.json").write_text(json.dumps(full))
+        (self.folder / f"{missing['camera']}.analysis.json").unlink()
+        summary = {"run_id": cached["run"], "fps": 2.95, "people": []}
+        redis = Mock()
+        redis.mget.return_value = [json.dumps([snapshot_version(cached["camera"]), summary])]
+        params = [("camera_id", source["camera"]) for source in (preview, cached, missing)]
+        with patch.object(app.state, "latest_status_cache", LatestStatusCache(redis), create=True):
+            result = self.client.get("/api/v1/cameras/snapshots", params=params + [("image_id", preview["camera"])])
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json(), {preview["camera"]: full, cached["camera"]: summary, missing["camera"]: None})
+        redis.mget.assert_called_once()
+
     def test_batch_snapshot_checks_ownership_and_falls_back_when_redis_is_down(self):
         visible, hidden, foreign = self.source(), self.source(), self.source()
         visible_camera, hidden_camera, foreign_camera = [source["camera"] for source in (visible, hidden, foreign)]
@@ -97,6 +113,7 @@ class StorageCleanupTests(unittest.TestCase):
                 "people": [{"label": 6, "score": .91, "points": [[.2, .3, .9]]}],
             }))
         redis = Mock()
+        # 캐시가 끊겨도 권한 필터, 선택 채널 이미지, 나머지 채널 요약이 유지되는지 확인한다.
         redis.mget.side_effect = RedisConnectionError()
         with patch.object(app.state, "latest_status_cache", LatestStatusCache(redis), create=True):
             result = self.client.get("/api/v1/cameras/snapshots", params=[

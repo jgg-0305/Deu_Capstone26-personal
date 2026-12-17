@@ -92,6 +92,7 @@ export function startWebcamFeed(id, stream, onError) {
 
 export function useSnapshots(sources, api, focusedId) {
   const [snapshots, setSnapshots] = useState({});
+  // 카메라 순서만 달라질 때는 폴링을 재시작하지 않는다. 실행 ID·상태·이미지 요청 대상의 변화만 비교한다.
   const keys = JSON.stringify(sources
     .filter((source) => ["running", "completed", "failed", "stopped"].includes(source.status))
     .map((source) => [source.id, source.status, source.run_id,
@@ -110,6 +111,7 @@ export function useSnapshots(sources, api, focusedId) {
       const query = new URLSearchParams();
       for (const [id, , , image] of entries) {
         query.append("camera_id", id);
+        // 집중 화면에서는 선택한 실시간 채널에만 JPEG와 상세 분석을 요청한다.
         if (image) query.append("image_id", id);
       }
       try {
@@ -117,6 +119,7 @@ export function useSnapshots(sources, api, focusedId) {
         if (controller.signal.aborted) return;
         const next = Object.fromEntries(entries.map(([id]) => [id, rows[id] ?? null]));
         setSnapshots((previous) => first ? next : { ...previous, ...next });
+        // 종료된 채널은 첫 요청에서 읽은 상태를 유지하고, 이후에는 실행 중인 채널만 다시 읽는다.
         if (active.length) timer = setTimeout(() => poll(active, false), 100);
       } catch {
         if (controller.signal.aborted) return;
@@ -127,6 +130,7 @@ export function useSnapshots(sources, api, focusedId) {
       }
     }
     poll(all, true);
+    // 화면이나 실행이 바뀌면 이전 요청과 타이머를 정리해 오래된 응답이 새 상태를 덮지 않게 한다.
     return () => { controller.abort(); clearTimeout(timer); };
   }, [keys, api]);
   return snapshots;

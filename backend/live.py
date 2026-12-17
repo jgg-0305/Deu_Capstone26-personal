@@ -132,6 +132,7 @@ async def analysis_frames(url, *, planar=False):
                 yield HEADER.pack(0, 0, 0., 0, 0)
                 continue
             sequence = frame.sequence
+            # YUV 헤더와 영상 평면을 분리해 전송한다. TCP 연결에서는 수신측이 전체 크기만큼 읽어 재조립한다.
             if planar:
                 parts = await anyio.to_thread.run_sync(frame.analysis_parts)
             else:
@@ -139,6 +140,8 @@ async def analysis_frames(url, *, planar=False):
             yield HEADER.pack(sum(map(len, parts)), frame.generation, frame.pts, frame.image.width, frame.image.height)
             for part in parts:
                 yield part
+            # 전송이 끝난 YUV 평면과 원본을 다음 분석 슬롯까지 잡아 두지 않는다.
+            del part, parts, frame
     finally:
         if source is not None:
             sources.release(source)

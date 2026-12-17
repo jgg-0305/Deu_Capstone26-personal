@@ -49,6 +49,7 @@ def read_snapshot(camera_id, run_id):
             return snapshot if isinstance(snapshot, dict) and snapshot.get("run_id") == str(run_id) else None
         except (FileNotFoundError, ValueError):
             return None
+        # Windows에서는 파일이 잠시 잠길 수 있어 같은 경로의 읽기를 짧게 재시도한다.
         except PermissionError:
             if os.name != "nt":
                 raise

@@ -231,6 +231,7 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
   const mounted = useRef(true);
   const all = sources.map((source) => ({ ...source, stream: webcams[source.id] }));
   const chosen = all.find((source) => source.id === selection) ?? all[0];
+  // 집중 화면에서는 현재 채널만 상세 이미지 대상으로 지정한다. 여러 영상이 보이는 화면은 모든 실행 채널을 지정한다.
   const snapshots = useSnapshots(sources, api, layout === "focus" ? chosen?.id : null);
   const configured = configuredSettings(models);
   const newSourceSettings = settings;

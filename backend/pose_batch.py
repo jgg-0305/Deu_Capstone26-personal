@@ -23,6 +23,7 @@ class PoseBatcher:
 
     def detect(self, frame, *, confidence, resolution):
         key = (confidence, resolution, frame.shape)
+        # 각 분석 채널은 자신의 Future로 결과를 받는다. 배치에 다른 채널이 들어와도 반환값을 섞지 않는다.
         result = Future()
         with self.ready:
             if self.closed:
@@ -55,11 +56,13 @@ class PoseBatcher:
                             break
                         self.ready.wait(remaining)
                 self.batch_sizes[len(frames)] += 1
+            # GPU 추론 동안 큐 잠금을 풀어 다음 요청의 등록을 허용한다.
             confidence, resolution, _ = key
             try:
                 outputs = self.detector.detect_batch(frames, confidence=confidence, resolution=resolution)
                 if len(outputs) != len(results):
                     raise RuntimeError("포즈 배치의 요청과 결과 개수가 일치하지 않습니다.")
+            # 한 배치가 실패하면 해당 요청에만 예외를 전달하고 이후 요청을 계속 처리한다.
             except Exception as error:
                 for result in results:
                     result.set_exception(error)
@@ -71,6 +74,7 @@ class PoseBatcher:
         with self.ready:
             return dict(self.batch_sizes)
 
+    # 새 요청을 막고 이미 등록된 요청의 처리가 끝날 때까지 실행 스레드를 기다린다.
     def close(self):
         with self.ready:
             self.closed = True
@@ -97,6 +101,7 @@ class PoseBatchPool:
         finally:
             with self.lock:
                 _, count = self.entries[key]
+                # 마지막 채널이 반납할 때만 배치 실행기와 그 가중치의 공유 등록을 종료한다.
                 if count == 1:
                     batcher.close()
                     del self.entries[key]

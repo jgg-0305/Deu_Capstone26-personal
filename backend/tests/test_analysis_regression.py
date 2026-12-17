@@ -18,16 +18,110 @@ from torch import nn
 
 from backend.api import AnalysisInput
 from backend import auxiliary_models
-from backend.worker import EventEpisodes, RtspFrameBacklog, RtspMediaClock, analyze, load_yolo_detector, rtsp_frames
+from backend.worker import (
+    EventEpisodes, RtspFrameBacklog, RtspMediaClock, analyze, create_behavior_buffer,
+    create_human_tracker, load_yolo_detector, rtsp_frames, publish_snapshot, snapshot_preview,
+    _release_warmup_memory, _warm_frame_detector, _reacquire_slots,
+)
 from core.article_tracking import ArticleTracker, RepeatedPocketMotion, applicable_article_evidence
+from core.bag_transfer import BagTransferTracker
 from core.kpt_behavior_classifier import TrackBehaviorBuffer
 from core.theft_monitor import TheftMonitor
 from core.tracking_geometry import match_keypoints
 
 
 class AnalysisRegressionTests(unittest.TestCase):
+    def test_first_unobserved_track_saves_one_delayed_pose_frame(self):
+        tracks = []
+        pending = RtspFrameBacklog(5, 1 / 3)
+        with patch("backend.worker.RtspFrameBacklog", return_value=pending), \
+                patch("backend.worker.Thread"), patch("backend.worker.time.monotonic", return_value=10.):
+            with rtsp_frames(Mock(), "/run/test", "lease", reserve_slots=lambda: _reacquire_slots(tracks)) as frames:
+                pending.append(("miss", 1000, 8.18, 1))
+                next(frames)
+                tracks.append({"observed": False, "missing_frames": 1})
+                pending.append(("next", 1333, 8.51, 1))
+                pending.append(("late", 1667, 8.82, 1))
+                pending.append(("fresh", 2000, 9.16, 1))
+                self.assertEqual(next(frames), ("next", 1333))
+                tracks[0]["missing_frames"] = 2
+                self.assertEqual(next(frames), ("fresh", 2000))
+
+    def test_shared_metal_warmup_retries_failure_and_skips_duplicate_camera_calls(self):
+        detector = Mock()
+        detector.detect.side_effect = [RuntimeError("warmup"), [], [], []]
+        with self.assertRaises(RuntimeError):
+            _warm_frame_detector(detector, None, True)
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _: _warm_frame_detector(detector, None, True), range(4)))
+        self.assertEqual(detector.detect.call_count, 2)
+        _warm_frame_detector(detector, None, False)
+        _warm_frame_detector(detector, None, False)
+        self.assertEqual(detector.detect.call_count, 4)
+
+    def test_preview_releases_fhd_and_preserves_original_coordinates_and_jpeg(self):
+        api = Mock()
+        frame = np.random.default_rng(7).integers(0, 256, (1080, 1920, 3), dtype=np.uint8)
+        original = ref(frame)
+        args = ([{"track_id": 1, "bbox": [0, 0, 960, 540]}], {1: [(960, 540, .9)]}, {},
+                [{"cls": 1, "bbox": [960, 540, 1920, 1080]}], set(), 1, 1234, 3., None, False, {"buffers": {}})
+        publish_snapshot(api, "/run", {}, "id", frame, *args)
+        expected = api.request.call_args.args[-1]["snapshot"]
+        preview = snapshot_preview(frame)
+        del frame
+        self.assertIsNone(original())
+        self.assertEqual(preview.shape, (360, 640, 3))
+        self.assertIs(snapshot_preview(preview), preview)
+        publish_snapshot(api, "/run", {}, "id", preview, *args, source_shape=(1080, 1920))
+        actual = api.request.call_args.args[-1]["snapshot"]
+        for key in ("image", "people", "objects", "width", "height"):
+            self.assertEqual(actual[key], expected[key])
+        self.assertEqual(actual["people"][0]["points"], [[.5, .5, .9]])
+
+    def test_mac_warmup_releases_idle_pages_once_and_tolerates_missing_symbol(self):
+        _release_warmup_memory.cache_clear()
+        self.addCleanup(_release_warmup_memory.cache_clear)
+        with patch("gc.collect"), patch("ctypes.CDLL") as library:
+            _release_warmup_memory()
+            _release_warmup_memory()
+            library.return_value.malloc_zone_pressure_relief.assert_called_once_with(None, 0)
+            _release_warmup_memory.cache_clear()
+            library.side_effect = OSError()
+            _release_warmup_memory()
+
+    def test_metal_cameras_reuse_only_the_verified_behavior_weights(self):
+        def create(index):
+            return create_behavior_buffer("model.pt", "verified", metal=True, max_missing=10 + index)
+
+        with patch.object(TrackBehaviorBuffer, "_build_and_load", side_effect=lambda _: nn.Identity()) as load:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                buffers = list(pool.map(create, range(4)))
+            load.assert_called_once_with("model.pt")
+            self.assertTrue(all(b.model is buffers[0].model for b in buffers))
+            self.assertFalse(buffers[0].model.training)
+            self.assertEqual([b.max_missing for b in buffers], [10, 11, 12, 13])
+            buffers[0].update([{"track_id": 1, "bbox": [0, 0, 10, 10]}], {1: np.ones((17, 3))})
+            self.assertEqual([b.progress(1)["valid"] for b in buffers], [1, 0, 0, 0])
+            self.assertIsNot(buffers[0].model, create_behavior_buffer("model.pt", "new", metal=True).model)
+            self.assertIsNot(buffers[0].model, create_behavior_buffer("model.pt", "verified", metal=False).model)
+            previous = ref(buffers[0].model)
+            del buffers
+            gc.collect()
+            self.assertIsNone(previous())
+
+    def test_metal_cameras_reuse_embedder_but_keep_separate_track_ids(self):
+        with patch("core.tracker.DeepSort", side_effect=lambda **kw: Mock(embedder=kw.get("embedder", Mock()))) as init:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                cameras = list(pool.map(lambda _: create_human_tracker(metal=True), range(4)))
+            self.assertEqual(sum("embedder" not in call.kwargs for call in init.call_args_list), 1)
+            self.assertEqual(len({id(c.tracker) for c in cameras}), 4)
+            embedder = cameras[0].tracker.embedder
+            self.assertTrue(all(c.tracker.embedder is embedder for c in cameras))
+            self.assertIsNot(create_human_tracker(metal=False).tracker.embedder, embedder)
+
     def test_rtsp_pocket_frames_survive_a_backlog_only_in_the_current_connection(self):
-        for protected, generation, expected in ((True, 1, 1000), (False, 1, 1667), (True, 2, 2000)):
+        # 동일 연결의 보호·미보호 시간 만료와 새 연결로 바뀌는 경우를 함께 비교한다.
+        for protected, generation, expected in ((True, 1, 1000), (False, 1, 1333), (True, 2, 2000)):
             with self.subTest(protected=protected, generation=generation):
                 pending = RtspFrameBacklog(5, 1 / 3)
                 with patch("backend.worker.RtspFrameBacklog", return_value=pending), patch("backend.worker.Thread"):
@@ -35,7 +129,7 @@ class AnalysisRegressionTests(unittest.TestCase):
                         pending.append(("first", 666, monotonic(), 1))
                         self.assertEqual(next(frames), ("first", 666))
                         now = monotonic()
-                        for pts, age in ((1000, 1.40), (1333, 1.07), (1667, .74), (2000, .08), (2333, .02)):
+                        for pts, age in ((1000, 1.40), (1333, .98), (1667, .74), (2000, .08), (2333, .02)):
                             pending.append(("frame", pts, now - age, generation))
                         if generation != 1:
                             self.assertEqual(next(frames), (None, expected))
@@ -55,7 +149,7 @@ class AnalysisRegressionTests(unittest.TestCase):
                 self.assertEqual(discarded, dropped)
                 self.assertEqual(preserved, dropped == 1333)
                 self.assertEqual([pending.pop()[1] for _ in expected], expected)
-                self.assertFalse(pending.has_frames())
+                self.assertIsNone(pending.peek())
 
     def test_rtsp_backlog_drops_an_unprotected_arrival_when_all_pending_frames_are_protected(self):
         pending = RtspFrameBacklog(5, 1 / 3)
@@ -63,6 +157,36 @@ class AnalysisRegressionTests(unittest.TestCase):
             pending.append(("frame", pts, tick / 3, 1))
         self.assertEqual(pending.append(("frame", 2000, 1.65, 1), (1, 1667)), (0, 2000, True))
         self.assertEqual([pending.pop()[1] for _ in range(5)], [333, 667, 1000, 1333, 1667])
+
+    def test_rtsp_reserves_consecutive_pocket_observations_during_slow_inference(self):
+        pending = RtspFrameBacklog(5, 1 / 3)
+        slots = Mock(return_value=0)
+        with patch("backend.worker.RtspFrameBacklog", return_value=pending), \
+                patch("backend.worker.Thread"), patch("backend.worker.time.monotonic", return_value=10.) as clock:
+            with rtsp_frames(Mock(), "/run/test", "lease", reserve_slots=slots) as frames:
+                pending.append(("first", 1000, 8., 1))
+                self.assertEqual(next(frames), ("first", 1000))
+                slots.return_value = 5
+                for step in range(1, 6):
+                    pending.append((step, 1000 + round(step * 1000 / 3), 8.2 + step / 3, 1))
+                self.assertEqual(next(frames), (1, 1333))
+                # 1.23초간 두 번째 상품을 분석하는 사이에도 다음 실측은 수신 대기열에 남는다.
+                for step in range(6, 10):
+                    pending.append((step, 1000 + round(step * 1000 / 3), 8.2 + step / 3, 1))
+                clock.return_value = 11.23
+                slots.return_value = 4
+                self.assertEqual(next(frames), (2, 1667))
+                self.assertEqual([pending.pop()[0] for _ in range(4)], [3, 4, 5, 9])
+
+    def test_rtsp_pocket_reservation_expires_and_cannot_cross_connections(self):
+        pending = RtspFrameBacklog(5, 1 / 3)
+        for step in range(1, 6):
+            pending.append((step, step * 1000 / 3, step / 3, 1))
+        pending.reserve(1, 0, 5)
+        self.assertEqual(pending.append((6, 2000, 3.1, 1))[1], 1000 / 3)
+        pending.append(("new", 0, 3.2, 2))
+        self.assertFalse(pending.reserved(1, 1000))
+        self.assertFalse(pending.reserved(2, 0))
 
     def test_rtsp_keeps_fresh_frames_in_order_even_if_more_frames_are_waiting(self):
         pending = RtspFrameBacklog(5, 1 / 3)
@@ -77,6 +201,63 @@ class AnalysisRegressionTests(unittest.TestCase):
                 self.assertEqual([next(frames) for _ in range(3)],
                                  [("frame", 1000), ("frame", 1333), ("frame", 1667)])
         self.assertEqual(stats["stale_dropped"], 1)
+
+    def test_rtsp_rescues_the_first_of_two_late_consecutive_source_slots(self):
+        pending = RtspFrameBacklog(5, 1 / 3)
+        stats = {}
+        with patch("backend.worker.RtspFrameBacklog", return_value=pending), patch("backend.worker.Thread"):
+            with rtsp_frames(Mock(), "/run/test", "lease", frame_stats=stats) as frames:
+                now = monotonic()
+                pending.append(("first", 333, now - 1.90, 1))
+                self.assertEqual(next(frames), ("first", 333))
+                # 666ms 프레임은 이미 수신 대기열에서 유실됐다.
+                for pts, age in ((1000, 1.58), (1333, 1.24), (1667, .89)):
+                    pending.append(("frame", pts, now - age, 1))
+                self.assertEqual(next(frames), ("frame", 1000))
+                self.assertEqual(next(frames), ("frame", 1667))
+        self.assertEqual(stats["stale_kept_continuity"], 1)
+        self.assertEqual(stats["stale_dropped"], 1)
+
+    def test_rtsp_keeps_first_new_article_after_a_stalled_bag_approach(self):
+        # 이동 중 가방을 본 뒤 상품이 두 슬롯 동안 검출되지 않은 상태를 재현한다.
+        for saw_bag in (True, False):
+            with self.subTest(saw_bag=saw_bag):
+                transfer = BagTransferTracker(recover_compressed=True)
+                detector = Mock()
+                detector.detect.return_value = {1: [((20, 40, 60, 90), .8)]} if saw_bag else {}
+                points = np.zeros((17, 3))
+                person = {"track_id": 1, "bbox": [0, 0, 100, 100], "keypoints": points}
+                appearance = np.array([1., 0.], np.float32)
+                for slot, x in enumerate((90, 78, None, None)):
+                    items = []
+                    if x is not None:
+                        points[9] = (x, 45, .95)
+                        items = [((x - 2, 43, x + 2, 47), .5, appearance)]
+                    self.assertFalse(transfer.update([person], items, slot / 3, None, detector))
+
+                self.assertFalse(transfer.waiting_for_bag_observation(4 / 3))
+                self.assertEqual(transfer.waiting_for_bag_observation(5 / 3), saw_bag)
+                self.assertFalse(transfer.waiting_for_bag_observation(2.))
+                pending = RtspFrameBacklog(5, 1 / 3)
+                stats = {}
+                with patch("backend.worker.RtspFrameBacklog", return_value=pending), \
+                        patch("backend.worker.Thread"), patch("backend.worker.time.monotonic", return_value=10.):
+                    with rtsp_frames(Mock(), "/run/test", "lease", frame_stats=stats,
+                                     keep_pending=transfer.waiting_for_bag_observation) as frames:
+                        pending.append(("last", 1000, 8., 1))
+                        self.assertEqual(next(frames), ("last", 1000))
+                        # 같은 연결에서 두 장이 연달아 일반 보관 시간 1초를 넘었다.
+                        for pts, age in ((1334, 1.501), (1667, 1.140), (2000, .828), (2334, .503)):
+                            pending.append(("frame", pts, 10. - age, 1))
+                        self.assertEqual(next(frames), ("frame", 1667 if saw_bag else 2000))
+                self.assertEqual(stats["stale_dropped"], 1 if saw_bag else 2)
+                if saw_bag:
+                    # 이전 궤적의 관측 수를 물려받지 않고 새 실측으로 시작한다.
+                    points[9] = (48, 45, .95)
+                    self.assertFalse(transfer.update([person], [((46, 43, 50, 47), .5, appearance)],
+                                                     1.667, None, detector))
+                    self.assertEqual(transfer.items[1].observations, 1)
+                    self.assertEqual(transfer.trace["seeded"], [1])
 
     def test_metal_model_sharing_is_scoped_to_the_artifact_and_settings(self):
         factory = Mock(side_effect=lambda *args, **kwargs: Mock())
@@ -169,6 +350,20 @@ class AnalysisRegressionTests(unittest.TestCase):
         self.assertEqual(episodes.started([rule], 3000, {1: 3.0}), [])
         self.assertEqual(episodes.started([], 3333), [])
         self.assertEqual(episodes.started([rule], 5000, {1: 7.0}), [rule])
+
+    def test_confirmed_bag_transfer_survives_only_unsupported_smoking_scores(self):
+        points = np.zeros((17, 3))
+        points[0] = (50, 10, .99)
+        points[9] = (50, 70, .99)
+        track = {"track_id": 1, "bbox": [0, 0, 100, 100], "keypoints": points}
+        args = ({1: (4, .88)}, {1}, [track])
+        self.assertEqual(applicable_article_evidence(*args), {1})
+        self.assertFalse(applicable_article_evidence(*args, supported_smoking=set()))
+        self.assertEqual(applicable_article_evidence(*args, supported_smoking=set(), conventional_active={1}), {1})
+        self.assertEqual(applicable_article_evidence(*args, supported_smoking=set(), bag_suspects={1}), {1})
+        self.assertFalse(applicable_article_evidence(*args, supported_smoking={1}, bag_suspects={1}))
+        points[9] = (50, 11, .99)
+        self.assertFalse(applicable_article_evidence(*args, supported_smoking=set(), bag_suspects={1}))
 
     def test_a_new_bag_transfer_is_reported_once_during_an_older_theft_prediction(self):
         episodes = EventEpisodes()

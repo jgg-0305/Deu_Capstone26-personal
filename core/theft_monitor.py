@@ -35,6 +35,7 @@ def _point_in_box(x, y, box, margin=0.0):
 class TheftMonitor:
     def __init__(self, pay_timeout=PAY_TIMEOUT_SEC, *, confirm_on_loss=True):
         self.pay_timeout = pay_timeout
+        # 실시간 입력은 프레임 누락이나 가림으로 사람을 놓칠 수 있어 추적 소실에 따른 자동 확정을 끈다.
         self.confirm_on_loss = confirm_on_loss
         self._stand_boxes = []      # 캐시된 가판대 영역
         self._pos_boxes = []        # 캐시된 결제기 영역

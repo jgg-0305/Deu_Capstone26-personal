@@ -57,8 +57,11 @@ def resume_rtsp_on_startup():
         logger.warning("DB 준비 상태를 확인할 수 없어 RTSP 자동 재개를 건너뛰었습니다.")
 
 
+# FastAPI 시작·종료 시점에 외부 연결과 공유 수신기를 함께 관리한다.
 @asynccontextmanager
 async def lifespan(application):
+    # DB 연결 풀과 Redis 클라이언트는 API 프로세스 수명 동안 공유한다.
+    # DB 조회와 RTSP 수신기 종료는 블로킹 작업이므로 별도 스레드에서 실행한다.
     with api_connections(), latest_status_cache() as cache:
         application.state.latest_status_cache = cache
         await anyio.to_thread.run_sync(resume_rtsp_on_startup)
@@ -996,7 +999,10 @@ def snapshots(request: Request, user: User, db: Db,
     """, (camera_id, user["id"], user["session_id"])).fetchall()
     # 권한과 최신 실행을 확인한 트랜잭션은 스냅샷을 읽기 전에 끝낸다.
     db.commit()
-    return read_statuses(rows, set(image_id or ()), getattr(request.app.state, "latest_status_cache", None))
+    statuses = read_statuses(rows, set(image_id or ()), getattr(request.app.state, "latest_status_cache", None))
+    # 파일과 Redis에서 읽은 값은 이미 JSON 자료형이다. 최상위 카메라 UUID만 문자열로
+    # 변환해 관제 요청마다 사람·관절·진단 정보를 재귀적으로 다시 변환하는 비용을 줄인다.
+    return JSONResponse({str(camera): status for camera, status in statuses.items()})
 
 
 @app.get("/api/v1/cameras")
@@ -1555,6 +1561,7 @@ def shared_frames(run_id: UUID, authorized: Worker, db: Db,
                   lease: Annotated[UUID, Header(alias="X-CCTV-Lease")],
                   frame_format: Annotated[str | None, Header(alias=PLANAR_HEADER_NAME)] = None):
     url = run_stream_url(db, run_id, lease)
+    # YUV 전송을 명시한 워커에만 새 형식을 허용해 기존 BGR 워커와도 호환한다.
     stream = analysis_frames(url, planar=True) if frame_format == PLANAR_FORMAT else analysis_frames(url)
     return StreamingResponse(stream, media_type="application/octet-stream",
                              headers={"X-Accel-Buffering": "no"})

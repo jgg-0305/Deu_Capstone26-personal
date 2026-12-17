@@ -53,11 +53,41 @@ from core.tracker import HumanTracker
 from core.tracking_geometry import match_keypoints
 
 RULE_VERSION = "stand-pos-v2"
-ARTICLE_RULE_VERSION = "article-trajectory-v25"
+ARTICLE_RULE_VERSION = "article-trajectory-v26"
 ARTICLE_ARBITRATION_THRESHOLD = 0.5
 STOP = Event()
-_metal_detectors = WeakValueDictionary()
+_metal_models = WeakValueDictionary()
 _metal_load_lock = Lock()
+
+
+def _warm_frame_detector(detector, frame, metal):
+    if not metal:
+        detector.detect(frame)
+        return
+    # 동일 가중치와 입력 설정의 검출기는 카메라 간 공유된다. 첫 호출이
+    # 성공한 뒤에만 완료 표시를 남겨 다른 채널의 중복 추론을 막는다.
+    with _metal_load_lock:
+        if not vars(detector).get("_live_warmed"):
+            detector.detect(frame)
+            detector._live_warmed = True
+
+
+@lru_cache(maxsize=1)
+def _release_warmup_memory():
+    """macOS 워커에서 모델 로딩 후 남은 할당기의 유휴 페이지를 한 번만 반환한다."""
+    import ctypes
+    import gc
+
+    # 네 채널이 동시에 예열을 마쳐도 실제 정리는 한 번만 한다. 실행 중인
+    # 텐서와 예열한 Metal 캐시는 유지해 첫 실측에서 다시 할당하지 않는다.
+    gc.collect()
+    try:
+        release = ctypes.CDLL(None).malloc_zone_pressure_relief
+    except (AttributeError, OSError):
+        return
+    release.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+    release.restype = ctypes.c_size_t
+    release(None, 0)
 
 
 class EventEpisodes:
@@ -84,6 +114,8 @@ class EventEpisodes:
         stand_episodes = stand_episodes or {}
         self.reported_stand = {tid: episode for tid, episode in self.reported_stand.items()
                                if stand_episodes.get(tid) == episode}
+        # 같은 ID의 모델·규칙 경보가 짧은 시간 안에 교체되면 이미 본 후보와 비교한다.
+        # 새 동작으로 경보를 다시 열 수 있는 시점은 최초 경보 기록으로 따로 관리한다.
         self.theft_seen = {tid: seen for tid, seen in self.theft_seen.items()
                            if 0 <= source_ms - seen[0] <= 1000}
         self.theft_started = {tid: started for tid, started in self.theft_started.items()
@@ -100,6 +132,7 @@ class EventEpisodes:
             if method == "model" and tid in repeated_pockets and tid not in self.theft_started:
                 starts_episode = True
             if method == "rule":
+                # 가판대 미결제와 가방 은닉은 각 규칙이 부여한 사건 시작값으로 중복 발행을 막는다.
                 if stand_episodes and candidates[key].get("rule_code") == "stand_pos":
                     episode = stand_episodes.get(tid)
                     reported = self.reported_stand
@@ -121,8 +154,11 @@ class EventEpisodes:
 
 def limit_cpu_threads(predictor):
     """YOLO 초기화가 덮어쓴 CPU 병렬도를 추론 시작 시 복원한다."""
-    if torch.get_num_threads() > 2:
-        torch.set_num_threads(2)
+    # Metal 워커는 카메라별 스레드가 이미 병렬로 동작한다. 외형 추출의 CPU 연산이
+    # 다시 여러 스레드를 점유해 다음 GPU 요청 제출을 지연시키지 않게 한다.
+    limit = 1 if predictor.device.type == "mps" else 2
+    if torch.get_num_threads() > limit:
+        torch.set_num_threads(limit)
 
 
 def load_yolo_detector(detector_type, path, artifact_id, *, metal, metal_fp16=False, **settings):
@@ -133,7 +169,7 @@ def load_yolo_detector(detector_type, path, artifact_id, *, metal, metal_fp16=Fa
             detector.device = "mps"
             if metal_fp16:
                 detector.half = True
-            enable_metal_pipeline(detector.model)
+            enable_metal_pipeline(detector.model, sequential_views=detector_type is BagDetector)
         return detector
 
     if not metal:
@@ -141,11 +177,33 @@ def load_yolo_detector(detector_type, path, artifact_id, *, metal, metal_fp16=Fa
     # 같은 가중치와 설정의 검출기만 공유한다. 마지막 사용자가 놓으면 캐시에서도 빠진다.
     key = (detector_type, path, artifact_id, metal_fp16, tuple(sorted(settings.items())))
     with _metal_load_lock:
-        detector = _metal_detectors.get(key)
+        detector = _metal_models.get(key)
         if detector is None:
             detector = create()
-            _metal_detectors[key] = detector
+            _metal_models[key] = detector
         return detector
+
+
+def create_behavior_buffer(path, artifact_id, *, metal, **settings):
+    if not metal:
+        return TrackBehaviorBuffer(path, **settings)
+    # Metal 워커의 행동 모델은 CPU에서 읽기 전용으로 실행한다. 검증된 가중치만 공유하고
+    # 입력 시퀀스, 임계값, 예측 이력은 카메라마다 새로 만든 버퍼에 둔다.
+    key = (TrackBehaviorBuffer, path, artifact_id)
+    with _metal_load_lock:
+        buffer = TrackBehaviorBuffer(path, device="cpu", shared_model=_metal_models.get(key), **settings)
+        _metal_models[key] = buffer.model
+        return buffer
+
+
+def create_human_tracker(*, metal, **settings):
+    if not metal:
+        return HumanTracker(**settings)
+    # DeepSORT의 기본 외형 추출기는 고정된 평가 모드다. ID와 외형 비교 기록은 공유하지 않는다.
+    with _metal_load_lock:
+        tracker = HumanTracker(embedder=_metal_models.get(HumanTracker), **settings)
+        _metal_models[HumanTracker] = tracker.tracker.embedder
+        return tracker
 
 
 def encode_event_image(frame):
@@ -277,13 +335,14 @@ def verified_models(api, behavior_model, pose_model="human_pose"):
 
 
 @contextmanager
-def source_frames(run, camera_id, api, path, lease, *, keep_pending=None, frame_stats=None):
+def source_frames(run, camera_id, api, path, lease, *, keep_pending=None, frame_stats=None, reserve_slots=None):
     source_type = run["source_type"]
     if source_type == "webcam":
         yield webcam_frames(camera_id)
         return
     if source_type == "rtsp":
-        with rtsp_frames(api, path, lease["lease_token"], keep_pending=keep_pending, frame_stats=frame_stats) as frames:
+        with rtsp_frames(api, path, lease["lease_token"], keep_pending=keep_pending,
+                         frame_stats=frame_stats, reserve_slots=reserve_slots) as frames:
             yield frames
         return
     capture = cv2.VideoCapture(str(source_path(run["source_storage_key"])))
@@ -345,14 +404,18 @@ class RtspMediaClock:
         return self.last
 
 
+# RAW YUV 헤더에 저장된 색 공간과 범위로 BGR을 복원해 검출기에 기존과 같은 픽셀을 전달한다.
 def decode_planar_frame(data, width, height):
     colorspace, color_range = PLANAR_HEADER.unpack_from(data)
     pixels = np.frombuffer(data, dtype=np.uint8, offset=PLANAR_HEADER.size).reshape(height * 3 // 2, width)
-    image = av.VideoFrame.from_ndarray(pixels, format=PLANAR_FORMAT)
+    # 읽기 전용 수신 버퍼를 BGR 변환이 끝날 때까지 공유한다. FHD 한 장당
+    # 약 3 MiB의 YUV 복사를 피하고, 반환되는 BGR 배열은 수신 버퍼와 독립적이다.
+    image = av.VideoFrame.from_numpy_buffer(pixels, format=PLANAR_FORMAT)
     image.colorspace, image.color_range = colorspace, color_range
     return image.to_ndarray(format="bgr24")
 
 
+# 수신 스레드가 원본 순서로 넣고 분석 스레드가 꺼내는 유한 대기열이다.
 class RtspFrameBacklog:
     def __init__(self, maxsize, interval):
         self.maxsize = maxsize
@@ -360,6 +423,21 @@ class RtspFrameBacklog:
         self.pending = deque()
         self.ready = Condition()
         self.generation = None
+        self.reservation = None
+        # 진행 중인 연속 확인에 한해 일반 보관 범위에 최대 1초를 더 허용한다.
+        self.reservation_limit = maxsize * interval + 1.
+
+    def reserve(self, generation, last_pts, slots):
+        # 수신 스레드에서는 추적기 상태에 접근하지 않고 연결 세대와 종료 시각만 읽는다.
+        with self.ready:
+            self.reservation = None
+            if slots and last_pts is not None:
+                end = last_pts + (min(slots, self.maxsize) + .5) * self.interval * 1000
+                self.reservation = (generation, end)
+
+    def reserved(self, generation, pts):
+        window = self.reservation
+        return window is not None and window[0] == generation and pts <= window[1]
 
     def append(self, item, protection=None):
         _, _, _, generation = item
@@ -367,19 +445,25 @@ class RtspFrameBacklog:
         preserved_oldest = False
         with self.ready:
             replaced = 0
+            # 재연결 시 이전 연결의 대기 프레임을 폐기해 서로 다른 영상 세대가 섞이지 않게 한다.
             if generation != self.generation:
                 replaced = len(self.pending)
                 self.pending.clear()
                 self.generation = generation
+                self.reservation = None
             if len(self.pending) == self.maxsize:
                 drop_index = 0
-                if protection is not None and protection[0] == generation:
-                    protected_until = protection[1]
+                # 새 프레임을 넣을 공간이 없으면 우선 보호 구간 밖이거나 보관 시간이 지난 프레임을 찾는다.
+                if self.reservation is not None or (protection is not None and protection[0] == generation):
+                    protected_until = protection[1] if protection and protection[0] == generation else -math.inf
                     for index, (_, pts, arrived, _) in enumerate(self.pending):
+                        if self.reserved(generation, pts) and item[2] - arrived <= self.reservation_limit:
+                            continue
                         if pts > protected_until or item[2] - arrived > self.maxsize * self.interval:
                             drop_index = index
                             break
                     else:
+                        # 기존 프레임이 모두 보호 대상이면 보호 범위 밖의 신규 프레임을 버린다.
                         if item[1] > protected_until:
                             return replaced, item[1], True
                 preserved_oldest = drop_index != 0
@@ -395,13 +479,20 @@ class RtspFrameBacklog:
                 raise Empty
             return self.pending.popleft()
 
-    def has_frames(self):
+    def peek(self):
         with self.ready:
-            return bool(self.pending)
+            return self.pending[0] if self.pending else None
+
+
+def _reacquire_slots(tracks):
+    # 확정된 사람이 처음 미관측된 직후에만 한 번 더 확인한다. 추가 폐기로
+    # 관절 이력이 끊기는 것을 막되, 장기 이탈 중에는 예약을 반복하지 않는다.
+    return int(any(not track.get("observed", True) and track.get("missing_frames") == 1
+                   for track in tracks))
 
 
 @contextmanager
-def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
+def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None, reserve_slots=None):
     # 일시적인 추론 지연은 짧은 대기열로 흡수하고, 오래 밀리면 실시간으로 복귀한다.
     max_wait = 1 / ANALYSIS_FPS
     history_size = 5
@@ -410,7 +501,7 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
     stopped = Event()
     stats = frame_stats if frame_stats is not None else {}
     stats.update(received=0, received_bytes=0, planar_frames=0, overflow_dropped=0,
-                 stale_dropped=0, overflow_kept_oldest=0, replaced_connection=0)
+                 stale_dropped=0, stale_kept_continuity=0, overflow_kept_oldest=0, replaced_connection=0)
 
     def read():
         headers = {"Authorization": f"Bearer {api.token}", "X-CCTV-Lease": lease,
@@ -438,6 +529,7 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
                         data = response.raw.read(size)
                         if len(data) != size:
                             break
+                        # YUV는 수신 즉시 변환하지 않는다. 대기열에서 살아남아 추론할 프레임만 소비 스레드에서 변환한다.
                         frame = ((data, width, height) if planar else
                                  np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3))
                         item = (frame, pts, time.monotonic(), generation)
@@ -448,6 +540,8 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
                         stats["replaced_connection"] += replaced
                         stats["overflow_dropped"] += overflow_pts is not None
                         stats["overflow_kept_oldest"] += preserved_oldest
+                        # 다음 응답을 읽는 동안 폐기되거나 소비된 FHD 입력을 붙들지 않는다.
+                        del item, frame, data
             except (requests.RequestException, WorkerError, HTTPError, OSError):
                 pass
             stopped.wait(1)
@@ -456,9 +550,10 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
         nonlocal protection
         generation = None
         last_pts = None
+        timeout_rescue = None
         while not stopped.is_set() and not STOP.is_set():
-            # The analysis thread owns the trackers. Publish an immutable source-time
-            # deadline for the receiver once the last delivered frame has been analyzed.
+            # 추적 상태는 분석 스레드만 읽는다. 직전 프레임 분석이 끝나면 보호 종료 시각과
+            # 연결 세대를 한 쌍으로 수신 스레드에 전달한다.
             next_protection = None
             if last_pts is not None and keep_pending is not None:
                 for step in range(history_size, 0, -1):
@@ -467,16 +562,36 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
                         next_protection = (generation, when + 0.5 * 1000 * max_wait)
                         break
             protection = next_protection
+            if reserve_slots is not None:
+                latest.reserve(generation, last_pts, reserve_slots())
             try:
                 frame, pts, received, current = latest.pop(timeout=1)
-                while latest.has_frames():
+                while (following := latest.peek()) is not None:
                     same_connection = current == generation
                     transfer_pending = same_connection and keep_pending is not None and keep_pending(pts / 1000)
-                    # Give a running stream one more sample interval to absorb short inference bursts.
+                    # 같은 연결은 짧은 추론 지연을 흡수하고, 확인 중인 상품 이동은 대기열 전체 범위까지 허용한다.
+                    # 폐기 여부는 수신 후 실제 경과 시간으로 판단한다.
                     wait_slots = history_size if transfer_pending else 3 if same_connection else 1
-                    age = time.monotonic() - received
+                    now = time.monotonic()
+                    age = now - received
+                    if same_connection and latest.reserved(current, pts) and age <= latest.reservation_limit:
+                        break
                     if age <= wait_slots * max_wait:
                         break
+                    next_pts, next_received, next_generation = following[1:]
+                    if (same_connection and next_generation == current
+                            and 0 < next_pts - pts <= 1500 * max_wait
+                            and age <= (history_size + 1) * max_wait):
+                        next_protected = keep_pending is not None and keep_pending(next_pts / 1000)
+                        next_limit = history_size if next_protected else 3
+                        gap = (pts - last_pts) / (1000 * max_wait)
+                        # 보통은 한 슬롯이 이미 빠졌을 때만 추가 공백을 막고, 반복 정체에서는 양보한다.
+                        can_bridge = (1.5 <= gap <= 2.5 and now - next_received > next_limit * max_wait
+                                      and (timeout_rescue is None or pts - timeout_rescue >= 1000))
+                        if transfer_pending or can_bridge:
+                            timeout_rescue = pts
+                            stats["stale_kept_continuity"] += 1
+                            break
                     try:
                         frame, pts, received, current = latest.pop()
                         stats["stale_dropped"] += 1
@@ -485,13 +600,18 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None):
             except Empty:
                 yield None, None
                 continue
+            # 첫 새 세대 프레임을 넘기기 전에 상태 초기화를 알린다. 타임아웃 신호에는 영상 시각이 없다.
             if generation is not None and current != generation:
+                timeout_rescue = None
                 yield None, pts
             generation = current
+            # peek로 빌린 다음 프레임은 대기열이 소유한다.
+            following = None
             if isinstance(frame, tuple):
                 frame = decode_planar_frame(*frame)
             last_pts = pts
             yield frame, pts
+            del frame
 
     reader = Thread(target=read, daemon=True)
     reader.start()
@@ -525,10 +645,18 @@ def webcam_frames(camera_id):
         raise SourceError("브라우저에서 웹캠 프레임을 받지 못했습니다.")
 
 
+def snapshot_preview(frame):
+    height, width = frame.shape[:2]
+    scale = min(1, 640 / width, 480 / height)
+    if scale >= 1:
+        return frame
+    return cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))))
+
+
 def publish_snapshot(api, path, lease, run_id, frame, tracks, keypoints, predictions,
                      objects, suspects, frame_count, pts, fps, scene, file_source, diagnostics,
-                     article_suspects=(), deferred_smoking=()):
-    height, width = frame.shape[:2]
+                     article_suspects=(), deferred_smoking=(), source_shape=None):
+    height, width = source_shape if source_shape is not None else frame.shape[:2]
 
     def box(item):
         x1, y1, x2, y2 = item["bbox"]
@@ -565,10 +693,7 @@ def publish_snapshot(api, path, lease, run_id, frame, tracks, keypoints, predict
         "width": width, "height": height, "updated_at_ms": round(time.time() * 1000),
         **{key: value for key, value in diagnostics.items() if key != "buffers"},
     }
-    scale = min(1, 640 / width, 480 / height)
-    if scale < 1:
-        frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))))
-    ok, image = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+    ok, image = cv2.imencode(".jpg", snapshot_preview(frame), [cv2.IMWRITE_JPEG_QUALITY, 72])
     if ok:
         snapshot["image"] = base64.b64encode(image.tobytes()).decode("ascii")
     api.request("POST", path + "/snapshot", {**lease, "snapshot": snapshot, "timeline": file_source})
@@ -605,6 +730,9 @@ class LiveSnapshotPublisher:
                         break
                 except requests.RequestException:
                     continue
+                finally:
+                    # 전송을 끝낸 콜백에 원본 프레임이 묶인 채 다음 추론을 기다리지 않게 한다.
+                    del send
         finally:
             self.api.session.close()
 
@@ -656,6 +784,7 @@ def analyze(api, camera_id, threshold, job=None):
         if metal_requested and not metal:
             print("Metal 추론을 사용할 수 없어 기존 YOLO 장치로 시작합니다.", flush=True)
 
+        # 기본 Metal 포즈 정밀도는 FP32다. FP16 전환과 여러 프레임 배치는 각각 별도 설정으로 켠다.
         pose_fp16 = metal and os.getenv("CCTV_RTSP_POSE_FP16") == "1"
         create_pose = partial(load_yolo_detector, HumanDetector, paths["pose"], ids["pose"], metal=metal,
                               metal_fp16=pose_fp16,
@@ -665,6 +794,7 @@ def analyze(api, camera_id, threshold, job=None):
             ("mps", paths["pose"], ids["pose"], pose_fp16), create_pose))
                       if batch_enabled else None)
         pose = pose_batch.detector if pose_batch else create_pose()
+        # Metal 단일 프레임은 전처리와 후처리를 겹치는 경로를 쓴다. 배치가 켜져 있으면 배치 실행기에 위임한다.
         detect_pose = pose.detect_live if metal else pose.detect
         if pose_batch:
             detect_pose = partial(pose_batch.detect, confidence=settings["detection_confidence"],
@@ -700,12 +830,14 @@ def analyze(api, camera_id, threshold, job=None):
         smoking_gate = ArticleSmokingGate()
         deferred_smoking = set()
         article_trace = None
-        behavior = None if rgb else TrackBehaviorBuffer(
-            paths["behavior"], abn_conf_thr=threshold, max_missing=settings["max_age"],
+        behavior = None if rgb else create_behavior_buffer(
+            paths["behavior"], ids["behavior"], metal=metal, abn_conf_thr=threshold, max_missing=settings["max_age"],
             theft_confirmation_threshold=max(.90, threshold, settings["event_threshold"]),
             verify_live_vandalism=rtsp_source,
             retry_missed_stride=rtsp_source and os.getenv("CCTV_RTSP_RETRY_BEHAVIOR") == "1",
             fast_theft_confirmation=rtsp_source,
+            # 최대 2초 분량의 미분석 슬롯만 허용한다. 실제 가림과 재연결은 별도 초기화한다.
+            max_source_gap_seconds=2. if rtsp_source else 0.,
         )
         scene = None
         predictions = {}
@@ -725,7 +857,7 @@ def analyze(api, camera_id, threshold, job=None):
             # 실시간 연결이 지속돼도 한 사람의 외형 비교 기록이 끝없이 늘지 않게 한다.
             "max_appearance_samples": None if file_source else 256,
         }
-        tracker = HumanTracker(**tracker_options)
+        tracker = create_human_tracker(metal=metal, **tracker_options)
         rule = TheftMonitor(confirm_on_loss=not rtsp_source)
         if not pose.is_pose or detector.names != {0: "stand", 1: "pos"}:
             raise RuntimeError("등록된 모델의 분류 구성이 올바르지 않습니다.")
@@ -734,12 +866,20 @@ def analyze(api, camera_id, threshold, job=None):
             tracker.warmup_live()
             warmup = np.zeros((360, 640, 3), dtype=np.uint8)
             if not pose_batch:
-                pose.detect(warmup)
-            detector.detect(warmup)
+                _warm_frame_detector(pose, warmup, metal)
+            _warm_frame_detector(detector, warmup, metal)
+            # Metal에서는 큰 가방 입력을 먼저 준비해 뒤의 작은 상품 입력들이
+            # 유휴 버퍼를 재사용할 수 있게 한다. 다른 장치는 기존 순서를 따른다.
+            if metal and bag_detector:
+                bag_detector.warmup_live()
             if article_detector:
                 article_detector.warmup_live()
-            if bag_detector:
+            if not metal and bag_detector:
                 bag_detector.warmup_live()
+            del warmup
+            if metal:
+                with _metal_load_lock:
+                    _release_warmup_memory()
 
         runtime = {"os": platform.system(), "arch": platform.machine(), "torch": str(torch.__version__),
                    "opencv": cv2.__version__, "ultralytics": version("ultralytics"),
@@ -761,10 +901,12 @@ def analyze(api, camera_id, threshold, job=None):
                 "article_trace": article_trace,
                 "cpu_threads": torch.get_num_threads(),
                 "reused_appearance_count": tracker.reused_embeddings,
+                # 수신량·대기열 초과·시간 만료·연결 교체를 별도 카운터로 노출해 프레임 손실 원인을 확인한다.
                 "rtsp_frame_stats": dict(frame_stats) if frame_stats is not None else None,
                 "source_fps": run.get("source_fps"),
                 "frame_duration_ms": round(1000 * settings["detection_interval"] / run["source_fps"], 3) if run.get("source_fps") else None,
                 "buffer_reset_count": behavior.reset_count if behavior else 0,
+                "recovered_source_gaps": behavior.recovered_source_gaps if behavior else 0,
                 "buffers": {t["track_id"]: behavior.progress(t["track_id"]) for t in tracks} if behavior else {},
                 "scene_buffer": {"collected": len(rgb.features), "required": 3} if rgb else None,
                 "behavior_threshold": threshold, "event_threshold": settings["event_threshold"],
@@ -774,12 +916,21 @@ def analyze(api, camera_id, threshold, job=None):
         last_heartbeat = started = time.monotonic()
         last_snapshot = 0
 
+        # 주머니·가방 이동 또는 모델의 도난 추가 확인에 필요한 영상 시각의 프레임을 보호한다.
         def keep_transfer_frame(seconds):
             return (article_tracker.waiting_for_pocket_observation(seconds)
                     or (bag_transfer is not None and bag_transfer.waiting_for_bag_observation(seconds))
                     or (behavior is not None and behavior.waiting_for_theft_confirmation(seconds)))
 
-        frame_options = {"keep_pending": keep_transfer_frame, "frame_stats": frame_stats} if rtsp_source else {}
+        def transfer_slots():
+            return max(article_tracker.pocket_recheck_slots(),
+                       _reacquire_slots(tracks),
+                       behavior.theft_recheck_slots() if behavior is not None else 0,
+                       bag_transfer.initial_link_slots() if bag_transfer is not None else 0,
+                       bag_transfer.bag_recheck_slots() if bag_transfer is not None else 0)
+
+        frame_options = {"keep_pending": keep_transfer_frame, "frame_stats": frame_stats,
+                         "reserve_slots": transfer_slots} if rtsp_source else {}
         with source_frames(run, camera_id, api, path, lease, **frame_options) as frames:
             for frame, pts in frames:
                 if STOP.is_set():
@@ -853,12 +1004,16 @@ def analyze(api, camera_id, threshold, job=None):
                         seconds = pts / 1000
                         due = article_tracker.needs_frame(seconds)
                         items, pocket_items, recovered_items = [], [], []
+                        # 새 영상 슬롯에서만 상품 모델을 실행한다. 확대 추적에서는 기본·근접 영역을 한 번에 검사한다.
                         if due and extended_article_tracking:
-                            items, pocket_items = article_detector.detect_with_compact_views(frame, observed_tracks)
+                            near_transfer = rtsp_source and bag_transfer is not None
+                            items, pocket_items = article_detector.detect_with_compact_views(
+                                frame, observed_tracks, near_transfer=near_transfer)
                         elif due:
                             items = article_detector.detect(frame, observed_tracks)
                             pocket_items = article_detector.detect(frame, observed_tracks, compact=True)
                         if due:
+                            # 기본 검출에서 놓친 상품이 있으면 직전 실측 상자와 손목 이동으로 근처를 다시 확인한다.
                             estimates = article_tracker.wrist_estimates(observed_tracks, seconds, frame.shape)
                             recovered_items = article_detector.recover_near_wrist(frame, estimates, items + pocket_items)
                         detections, views = merge_article_views(items, pocket_items + recovered_items)
@@ -868,13 +1023,10 @@ def analyze(api, camera_id, threshold, job=None):
                                                                seconds, frame, bag_detector)
                         rule_candidates = behavior.rule_candidates(predictions, ARTICLE_ARBITRATION_THRESHOLD)
                         article_suspects = applicable_article_evidence(
-                            rule_candidates, set(article) | bag_suspects, observed_tracks, bag_suspects=bag_suspects)
-                        if rtsp_source:
-                            article_suspects.difference_update(
-                                tid for tid, (label, score) in rule_candidates.items()
-                                if label == 4 and score >= .75
-                                and (tid in supported_smoking or tid not in article_tracker.conventional_active)
-                            )
+                            rule_candidates, set(article) | bag_suspects, observed_tracks,
+                            bag_suspects=bag_suspects, supported_smoking=supported_smoking if rtsp_source else None,
+                            conventional_active=article_tracker.conventional_active)
+                        # 손 동작이 겹칠 때 기존 흡연 점수의 잔류와 새 손·얼굴 관측을 구별해 경보 충돌을 줄인다.
                         deferred_smoking = smoking_gate.update(rule_candidates, article_suspects, observed_tracks,
                                                                behavior.inference_origins, ARTICLE_ARBITRATION_THRESHOLD)
                         if due:
@@ -944,15 +1096,22 @@ def analyze(api, camera_id, threshold, job=None):
                 if recorder:
                     recorder.start(round(pts), event_ids)
                 frame_count += 1
+                # 추론·사건 사진 처리가 끝난 후 전송 대기열과 마지막 상태에는 축소본만
+                # 남긴다. 상자와 관절의 정규화 기준은 원본 영상의 크기다.
+                source_shape = frame.shape[:2]
+                if rtsp_source:
+                    frame = snapshot_preview(frame)
                 publish_due = (frame_count - 1) % settings["detection_interval"] == 0 if file_source else now - last_snapshot >= 0.10
                 if publish_due:
                     snapshot = (path, lease, run["id"], frame, tracks, keypoints, predictions, objects,
                                 set(suspects), frame_count, pts, frame_count / max(.01, time.monotonic() - started),
-                                scene, file_source, diagnostics(), set(article_suspects), set(deferred_smoking))
+                                scene, file_source, diagnostics(), set(article_suspects), set(deferred_smoking),
+                                source_shape)
                     if publisher:
                         publisher.submit(lambda client, args=snapshot: publish_snapshot(client, *args))
                     else:
                         publish_snapshot(api, *snapshot)
+                    del snapshot
                     last_snapshot = now
                     last_frame_pts = pts
         if STOP.is_set():
@@ -966,7 +1125,7 @@ def analyze(api, camera_id, threshold, job=None):
         publish_snapshot(api, path, lease, run["id"], frame, tracks, keypoints,
                          predictions, objects, suspects, frame_count, pts,
                          frame_count / max(0.01, time.monotonic() - started), scene, file_source,
-                         {**diagnostics(), "phase": "completed"}, article_suspects, deferred_smoking)
+                         {**diagnostics(), "phase": "completed"}, article_suspects, deferred_smoking, source_shape)
         status = "completed"
     except SourceError:
         error_code = "source_unavailable"

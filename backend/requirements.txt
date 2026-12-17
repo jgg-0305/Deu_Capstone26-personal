@@ -1,6 +1,8 @@
 fastapi>=0.121,<1
 uvicorn>=0.34,<1
+# 관제 API에서 PostgreSQL 연결을 재사용할 때 필요한 연결 풀을 함께 설치한다.
 psycopg[binary,pool]>=3.2,<4
+# 관제 카드의 최신 분석 요약을 캐시하는 API 클라이언트다.
 redis>=5,<8
 argon2-cffi>=23.1,<26
 cryptography>=44
