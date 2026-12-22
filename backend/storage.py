@@ -40,6 +40,8 @@ def clip_filenames(db, camera_id):
 
 
 def file_names(camera, run_ids):
+    # 카메라별로 하나씩 덮어쓰는 미리보기와 달리 타임라인은 실행마다 생긴다.
+    # 같은 파일을 재분석한 경우도 빠짐없이 집계하려면 모든 실행 ID가 필요하다.
     names = {f"{camera['id']}.analysis.json", f"{camera['id']}.webcam.jpg"}
     names.update(f'{run_id}.timeline.jsonl' for run_id in run_ids)
     original = source_filename(camera)
@@ -68,6 +70,8 @@ def inventory(db, owner_id):
             SELECT 1 FROM storage_deletions d WHERE d.camera_id = c.id AND d.status = 'pending'))
         ORDER BY c.created_at DESC, c.id DESC
     ''', (owner_id,)).fetchall()
+    # 여러 소스가 같은 원본을 가리킬 수 있다. 소스별 용량에는 각자 참조하는 파일을
+    # 모두 표시하고 전체 용량은 파일명을 합친 집합으로 계산해 중복을 제거한다.
     all_files = set()
     rows = []
     for camera in cameras:
@@ -106,6 +110,8 @@ def prepare_purge(db, camera):
                   WHERE event_id IN (SELECT id FROM detection_events WHERE run_id = ANY(%s))
                     AND status IN ('queued', 'retry_wait', 'delivering')''', (run_ids,))
     db.execute("UPDATE media_assets SET status = 'deleting' WHERE run_id = ANY(%s) AND status <> 'deleted'", (run_ids,))
+    # 각 파일의 삭제 요청을 별도 행으로 남겨 일부 파일만 삭제돼도 남은 작업을 찾는다.
+    # 같은 카메라에 삭제를 다시 요청하면 기존 처리 이력은 그대로 둔다.
     for filename in sorted(names):
         db.execute('''INSERT INTO storage_deletions(camera_id, filename) VALUES (%s, %s)
                       ON CONFLICT (camera_id, filename) DO NOTHING''', (camera['id'], filename))
@@ -121,6 +127,8 @@ def cleanup_camera(db, camera_id):
     for job in jobs:
         try:
             path = managed_path(job['filename'])
+            # 파일 삭제 후 DB 반영 전에 중단됐다면 재시도 시 이미 파일이 없을 수 있다.
+            # 이 경우 작업은 완료하되 이번에 확보한 용량은 0으로 기록한다.
             size = path.stat().st_size if path.exists() else 0
             path.unlink(missing_ok=True)
         except (OSError, ValueError):
@@ -133,6 +141,7 @@ def cleanup_camera(db, camera_id):
                        (size, job['id']))
     pending = db.execute("SELECT count(*) AS n FROM storage_deletions WHERE camera_id = %s AND status = 'pending'",
                          (camera_id,)).fetchone()['n']
+    # 한 파일이라도 보류 중이면 해당 카메라의 미디어를 일괄 삭제 완료로 바꾸지 않는다.
     if not pending:
         db.execute("""UPDATE media_assets SET status = 'deleted', deleted_at = now()
                       WHERE run_id IN (SELECT id FROM inference_runs WHERE camera_id = %s)

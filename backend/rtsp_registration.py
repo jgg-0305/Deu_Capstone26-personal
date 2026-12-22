@@ -17,6 +17,8 @@ def camera_networks():
     try:
         networks = tuple(ip_network(value.strip()) for value in os.getenv("CCTV_RTSP_NETWORKS", "").split(",")
                          if value.strip())
+        # 설정한 대역 전체가 같은 주소 체계의 사설망 안에 들어와야 한다.
+        # 여러 대역 중 하나라도 벗어나면 잘못된 설정으로 처리한다.
         if any(not any(net.version == private.version and net.subnet_of(private)
                        for private in PRIVATE_NETWORKS) for net in networks):
             raise ValueError
@@ -30,6 +32,8 @@ def require_camera_address(value):
         address = ip_address(value.strip())
     except ValueError:
         raise HTTPException(422, "카메라 IP 주소를 입력하세요.") from None
+    # 등록 범위를 비워 두면 웹에서 직접 주소를 추가할 수 없다. 서버 설정 누락과
+    # 입력한 카메라가 허용 범위 밖인 경우를 구분해 응답한다.
     networks = camera_networks()
     if not networks:
         raise HTTPException(503, "서버에 웹 카메라 등록 범위(CCTV_RTSP_NETWORKS)를 설정하세요.")
@@ -80,6 +84,8 @@ def encrypt_camera_login(camera_id, username, password):
 
 def resolve_source(username, source):
     public_url = source["source_uri"]
+    # 서버 설정에서 가져온 카메라는 기존 주소 목록으로 확인한다. 웹에서 등록한 카메라는
+    # 사용 시점에도 네트워크와 포트를 재검사해 등록 후 바뀐 설정을 반영한다.
     if source["rtsp_camera_id"] is None:
         return resolve_camera(username, public_url)
     require_rtsp_user(username)
@@ -98,5 +104,7 @@ def resolve_source(username, source):
 
 def authenticated_url(public_url, login, password):
     parts = urlsplit(public_url)
+    # 아이디와 비밀번호에 @, 콜론, 슬래시가 포함돼도 주소 경계가 달라지지 않도록
+    # 각 값을 따로 인코딩한다. 인증 정보를 붙인 주소는 수신 연결에 사용한다.
     auth = f"{quote(login, safe='')}:{quote(password, safe='')}"
     return urlunsplit(parts._replace(netloc=f"{auth}@{parts.netloc}"))

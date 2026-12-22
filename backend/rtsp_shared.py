@@ -42,11 +42,15 @@ class Frame:
 
     def analysis_parts(self):
         image = self.image
+        # YUV420P는 색차 평면의 가로와 세로가 절반이다. 두 축을 정확히 나눌 수 없거나
+        # 원본 형식이 다르면 워커가 바로 읽을 수 있는 BGR 배열 한 개로 보낸다.
         if image.format.name != PLANAR_FORMAT or image.width % 2 or image.height % 2:
             return (self.raw(),)
         # 카메라의 원본 색 공간을 보존하고 워커에서 실제 분석할 프레임만 BGR로 변환한다.
         header = PLANAR_HEADER.pack(image.colorspace, image.color_range)
         planes = image.planes
+        # 행 사이에 여분의 바이트가 없을 때만 디코더 메모리를 그대로 공유한다.
+        # 패딩까지 보내면 워커가 계산한 평면 경계와 어긋나 색이 잘못 복원된다.
         if all(plane.line_size == plane.width for plane in planes):
             return (header, *(memoryview(plane)[:plane.width * plane.height].toreadonly()
                               for plane in planes))
@@ -60,6 +64,8 @@ class Frame:
 
     def jpeg(self):
         with self.lock:
+            # 같은 프레임을 여러 브라우저가 요청해도 축소와 JPEG 인코딩은 한 번만 한다.
+            # 분석에 전달할 원본은 그대로 두고 미리보기용 결과만 이 프레임에 보관한다.
             if self._jpeg is None:
                 width, height = self.image.width, self.image.height
                 scale = min(1, 960 / width, 540 / height)
@@ -111,6 +117,8 @@ def clip_packets(packets, event_ms, end_ms):
     if covering and packets[covering[-1]].position >= end_ms - 15_900:
         first = covering[-1]
     else:
+        # 앞선 키프레임을 쓰면 길이 제한을 넘거나 이미 버퍼에서 빠진 경우다.
+        # 사건 시각까지 재생을 시작할 수 있는 다음 키프레임이 없다면 이 클립은 생략한다.
         first = next((index for index, packet in enumerate(packets)
                       if packet.keyframe and start_ms <= packet.position <= event_ms), None)
     if first is None:
@@ -182,6 +190,8 @@ class Source:
         stream = container.streams.video[0]
         stream.codec_context.thread_count = 1
         with self.condition:
+            # sequence는 수신기가 살아 있는 동안 계속 증가하고 generation은 다시 연결할
+            # 때마다 바뀐다. 워커는 세대가 바뀐 첫 표본 앞에서 대기열과 추적 이력을 정리한다.
             self.generation += 1
             self.stream = stream
         offset = None
@@ -197,6 +207,8 @@ class Source:
                     # 카메라가 부여한 첫 표시 시각은 0이 아닐 수 있다. 녹화 패킷과
                     # 디코딩된 분석 프레임이 같은 사건 시각을 가리키도록 기준을 맞춘다.
                     offset = (monotonic() - self.started) * 1000 - timestamp
+                # 사건 녹화에 필요한 H.264 압축 패킷은 디코딩 전에 보관한다. 분석이 선택한
+                # 프레임 수와 무관하게 버퍼에 남은 원본 영상으로 클립을 만들 수 있다.
                 if packet.dts is not None and packet.size and stream.codec_context.name == "h264":
                     entry = Encoded(bytes(packet), packet.pts, packet.dts, packet.duration or 0,
                                     packet.time_base, packet.is_keyframe, timestamp + offset)
@@ -261,6 +273,8 @@ class Source:
                 container.close()
                 raise
         with container:
+            # 첫 패킷의 디코딩 시각을 기준으로 표시 시각과 디코딩 시각을 함께 옮긴다.
+            # 두 시각의 차이를 보존해야 표시 순서와 복호화 순서가 다른 프레임도 재생된다.
             start = packets[0].dts
             for item in packets:
                 packet = av.Packet(item.data)
@@ -284,6 +298,8 @@ class Sources:
 
     def done(self, item):
         with self.lock:
+            # 종료 콜백은 수신 스레드에서 실행된다. 같은 주소에 새 수신기가 등록됐다면
+            # 이전 연결을 정리하는 과정에서 새 항목을 지우지 않는다.
             if self.active.get(item.url) is item:
                 del self.active[item.url]
 
@@ -300,6 +316,7 @@ class Sources:
                         item.idle_at = None
                         return item
             # 종료 중인 연결이 실제로 닫힌 이후에만 다시 연결한다.
+            # 종료 콜백도 self.lock을 얻어야 한다. 잠금을 풀고 기다려야 서로의 종료를 기다리지 않는다.
             item.thread.join()
 
     def release(self, item):

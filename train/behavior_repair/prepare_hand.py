@@ -32,6 +32,8 @@ CASE = 'C_3_12_41_BU_DYA_07-29_15-20-29_CE_RGB_DF2_F2'
 def select(clips, limit):
     selected = []
     for label in range(1, 8):
+        # 클립 이름의 해시로 순서를 고정하고 행동별로 같은 촬영 그룹에서 한 편만 고른다.
+        # 압축 파일을 읽은 순서가 달라져도 같은 후보에서 같은 표본을 뽑기 위해서다.
         groups = set()
         for clip in sorted((c for c in clips if c.label == label),
                            key=lambda c: sha256(('hand-v1:' + c.name).encode()).digest()):
@@ -53,6 +55,8 @@ def extract(scratch, expected, events, detector, embedder):
         os.chdir(cwd)
     count, width, height = expected
     try:
+        # XML의 시작·종료 표시는 프레임 번호다. 영상의 초당 프레임 수와 크기, 총 장수가
+        # 라벨과 맞아야 같은 시각에 같은 좌표를 비교할 수 있다.
         if not cap.isOpened() or abs(cap.get(cv2.CAP_PROP_FPS) - 3) > .01:
             raise ValueError('Missing or invalid 3 FPS video')
         for begin in range(0, count, 16):
@@ -62,6 +66,8 @@ def extract(scratch, expected, events, detector, embedder):
                 if not ok or frame.shape[:2] != (height, width):
                     raise ValueError(f'Video/XML mismatch at frame {i}')
                 frames.append(frame)
+            # 검출과 외형 특징 계산은 여러 장을 묶되 ID 이력은 시간 순서대로 한 장씩 갱신한다.
+            # 프레임을 건너뛰거나 순서를 바꾸면 XML의 인물과 연결되는 추적 ID도 달라질 수 있다.
             batches = detect_batch(detector, frames)
             embeddings = embed_batch(tracker, frames, batches)
             for i, (frame, detections, embed) in enumerate(zip(frames, batches, embeddings), begin):
@@ -70,6 +76,8 @@ def extract(scratch, expected, events, detector, embedder):
                 for track in tracker.update(detections, frame, embeds=embed):
                     if track['observed']:
                         box, points = track['bbox'], track['keypoints']
+                        # 실시간 행동 분류와 같은 함수로 관절·손 특징을 조합한다. 여기서 float16은
+                        # 추출 자료의 저장 형식이고 학습 시 모델에 넣을 때 다시 float32로 변환한다.
                         vector = encode_context(frame, points, box, _encode(points, box))
                         tracks[track['track_id']][i] = (box, vector.astype(np.float16))
         if cap.read()[0]:
@@ -81,10 +89,14 @@ def extract(scratch, expected, events, detector, embedder):
         actor = match_actor(tracks, start)
         # 사건 종료 시 추적 연결로 위치 오차를 검토하고 모호한 학습 라벨을 제외한다.
         end_actor = match_actor(tracks, end)
+        # 첫 값이 -1이면 시작 인물을 찾지 못한 경우다. 네 번째 값은 종료 시점에
+        # 다른 ID가 대응됐는지를 표시하며 train_hand.windows에서 학습 대상 선택에 쓴다.
         actors.append((-1 if actor is None else actor, start[0], end[0],
                        int(end_actor is not None and end_actor != actor)))
         for frame, box in (start, end):
             marker_scores.append(max((iou(box, d['bbox']) for d in detections_at[frame]), default=0))
+    # 실측한 시점만 저장한다. 배열의 행 번호는 영상 프레임 번호와 다르므로
+    # 특징 벡터마다 (추적 ID, 원본 프레임 번호)를 같은 순서로 남긴다.
     rows = [(tid, frame, vector) for tid, positions in tracks.items()
             for frame, (_, vector) in positions.items()]
     if not rows:

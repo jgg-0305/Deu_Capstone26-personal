@@ -31,6 +31,8 @@ function position(ms) {
 }
 
 async function request(path, body, method = body === undefined ? "GET" : "POST", signal) {
+  // 영상과 가중치는 파일 자체가 요청 본문이다. 파일명과 설정은 호출부가 쿼리에 넣고,
+  // 나머지 요청은 JSON으로 직렬화한다. 본문이 없는 조회에는 Content-Type을 붙이지 않는다.
   const file = body instanceof File;
   const response = await fetch("/api/v1" + path, {
     method,
@@ -38,6 +40,7 @@ async function request(path, body, method = body === undefined ? "GET" : "POST",
     headers: { "X-CCTV-Request": "1", ...(body !== undefined && { "Content-Type": file ? "application/octet-stream" : "application/json" }) },
     body: file ? body : body === undefined ? undefined : JSON.stringify(body),
   });
+  // 중지·삭제처럼 본문이 없는 성공 응답을 JSON으로 읽으면 파싱 오류가 발생한다.
   if (response.status === 204) return null;
   const data = await response.json();
   if (!response.ok) {
@@ -106,6 +109,8 @@ function WebcamVideo({ stream }) {
 
 function RtspPreview({ source }) {
   const image = useRef(null);
+  // 연결을 요청한 시점과 실제 첫 이미지가 표시되는 시점을 구분한다.
+  // 첫 이미지가 도착하면 연결 제한 시간을 해제하고, 중지하면 이미지 요청을 끊는다.
   const [playing, setPlaying] = useState(false);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -144,6 +149,8 @@ function SourceTile({ source, selected, onSelect, onVideoError, rename, remove, 
     const dialog = renameDialog.current;
     if (editing && dialog && !dialog.open) dialog.showModal();
   }, [editing]);
+  // 재분석 직후에는 새 실행 정보와 직전 실행의 스냅샷이 잠시 공존할 수 있다.
+  // 같은 실행의 이미지만 사용해 이전 사람 ID나 관절이 새 영상 위에 남지 않게 한다.
   const workerPreview = source.status === "running" && snapshot?.image && snapshot.run_id === source.run_id;
   const visibleDisplay = overlay ? display : {
     box: false, id: false, points: false, label: false,
@@ -227,6 +234,8 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
   const [pending, setPending] = useState(false);
   const [devices, setDevices] = useState([]);
   const [webcams, setWebcams] = useState({});
+  // webcams는 타일을 다시 그릴 때 필요한 영상이고, streams는 장치를 해제할 때 쓰는 정보다.
+  // 페이지를 떠날 때도 최신 종료 함수를 찾을 수 있도록 장치별로 보관한다.
   const streams = useRef(new Map());
   const mounted = useRef(true);
   const all = sources.map((source) => ({ ...source, stream: webcams[source.id] }));
@@ -241,6 +250,8 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
 
   useEffect(() => {
     if (chosen) {
+      // 주기적으로 목록을 조회하면 같은 소스도 매번 새 객체로 들어온다. 설정 패널을
+      // 다시 채우는 시점을 제한해 사용자가 편집 중인 임곗값이 덮어써지지 않게 한다.
       const key = chosen.id + ":" + (chosen.run_id || "") + ":" + Boolean(configured);
       if (settingsSource.current !== key && chosen.behavior_model) {
         settingsSource.current = key;
@@ -261,6 +272,8 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
   useEffect(() => {
     const current = streams.current;
     mounted.current = true;
+    // 웹캠 영상은 브라우저가 공급한다. 페이지가 닫히면 트랙을 멈추고 서버에도
+    // 소스 제거를 요청한다. 서버가 직접 수신하는 RTSP는 이 목록에 들어가지 않는다.
     const release = () => {
       for (const [id, { stop }] of current) {
         stop();
@@ -323,7 +336,11 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
       })[error.name] || "웹캠을 열 수 없습니다.");
     }
     const track = stream.getVideoTracks()[0];
+    // 기본 장치와 목록에서 선택한 장치가 실제로 같은 웹캠일 수 있다.
+    // 권한 승인 뒤 브라우저가 열어 준 트랙의 식별자를 우선해 중복을 검사한다.
     const deviceKey = track.getSettings().deviceId || deviceId || "default";
+    // 등록과 전송이 모두 시작된 뒤부터 streams가 장치 해제를 맡는다.
+    // 그 전에 화면을 떠나거나 등록이 실패하면 finally에서 직접 트랙을 닫는다.
     let attached = false;
     try {
       if (!mounted.current) return;
@@ -371,6 +388,8 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
           if (!window.isSecureContext) throw new Error("카메라 계정 입력에는 로컬 접속 또는 HTTPS가 필요합니다.");
           const connection = { ip: ip.trim(), port: port ? Number(port) : null,
             camera_username: camera_username.trim(), camera_password };
+          // 첫 제출에서는 카메라가 제공하는 스트림 목록만 조회한다. 사용자가 프로필을
+          // 선택해 다시 제출할 때 서비스와 토큰을 보내 실제 소스와 분석 작업을 만든다.
           if (!onvifProfiles.length) {
             const { profiles } = await api("/cameras/onvif/discover", connection);
             setOnvifProfiles(profiles);
@@ -435,6 +454,8 @@ function Monitor({ sources, models, selection, select, api, canWrite, refresh, r
     setPending(true);
     try {
       const model = await api("/models/" + role + "/upload?" + new URLSearchParams({ filename: file.name }), file);
+      // 업로드 응답의 모델 이름을 다음 분석 설정에 반영한다. 실행 중인 워커는
+      // 시작할 때 정한 모델과 설정으로 계속 처리하므로 적용하려면 새 실행이 필요하다.
       await refreshModels();
       setSettings((old) => ({ ...old, [role + "_model"]: model.name }));
       if (role === "behavior") setAttachedBehavior({ name: model.name, filename: file.name });
@@ -590,6 +611,8 @@ function Records({ sources, api, revision, canWrite, onError, notify, refresh, o
   const generation = useRef(0);
   const event = events.find((entry) => entry.id === selected);
 
+  // 필터 변경과 다음 페이지 요청이 겹치면 나중에 보낸 요청이 먼저 끝날 수 있다.
+  // 가장 최근 요청만 목록과 로딩 상태를 바꾸도록 요청마다 번호를 매긴다.
   const load = useCallback(async (cursor) => {
     const sequence = ++generation.current;
     setLoading(true);
@@ -597,6 +620,8 @@ function Records({ sources, api, revision, canWrite, onError, notify, refresh, o
     if (camera) params.set("camera_id", camera);
     if (method) params.set("method", method);
     if (cursor) {
+      // 여러 사건의 감지 시각이 같아도 페이지 경계에서 빠지지 않도록
+      // 서버의 정렬 기준과 같은 순서로 시각과 사건 ID를 함께 전달한다.
       params.set("before", cursor.detected_at);
       params.set("before_id", cursor.id);
     }
@@ -648,6 +673,8 @@ function Records({ sources, api, revision, canWrite, onError, notify, refresh, o
     setDeleteError("");
     setSaving(true);
     try {
+      // 삭제가 성공한 뒤 진행 중이던 목록 요청을 무효화한다. 삭제 전 응답이 늦게
+      // 도착해도 방금 지운 사건을 다시 표시하지 않는다.
       await api("/events/delete", { event_ids: [...checked] }, "POST");
       generation.current += 1;
       setLoading(false);
@@ -769,6 +796,8 @@ function Dashboard({ user, logout }) {
   }, [api]);
 
   useEffect(() => {
+    // 소스 목록은 대기·실행·종료 전환을 확인하는 용도다. 영상과 관절은
+    // useSnapshots에서 별도 주기로 요청하므로 이 타이머가 화면 FPS를 결정하지 않는다.
     const poll = () => refresh().catch(onError);
     poll();
     api("/models").then(setModels).catch(onError);
@@ -892,6 +921,8 @@ function App() {
   const logout = useCallback((reason = "") => { setSession(null); setMessage(reason); }, []);
   const [checking, setChecking] = useState(true);
   useEffect(() => {
+    // 새로고침해도 기존 로그인 세션이 남아 있을 수 있다. 서버 확인이 끝날 때까지
+    // 로그인 폼을 보류하고, 세션이 없는 401 응답은 첫 방문으로 처리한다.
     request("/auth/me").then(setSession).catch((error) => {
       if (error.status !== 401) setMessage(error.message);
     }).finally(() => setChecking(false));

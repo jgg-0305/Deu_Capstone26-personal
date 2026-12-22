@@ -23,6 +23,8 @@ const wristScore = (person, index) => person.points?.[index]?.[2];
 
 function behaviorText(person, snapshot, details = false) {
   if (person.observed === false) return "관절 미관측 · 추적 유지";
+  // 현재 설정 패널의 값은 다음 실행에 쓰일 수 있다. 라벨 옆에는 이 스냅샷을
+  // 생성한 워커의 기준을 표시해 과거 판정의 의미를 유지한다.
   const threshold = snapshot.behavior_threshold;
   const modelCutoff = threshold == null ? "" : ` · 모델 기준 ${percent(threshold)}`;
   const theftScore = person.buffer?.theft_score;
@@ -54,6 +56,8 @@ export function startWebcamFeed(id, stream, onError) {
   video.muted = true;
   video.playsInline = true;
   video.srcObject = stream;
+  // JPEG 변환과 업로드가 다음 타이머까지 끝나지 않으면 그 시점의 캡처를 건너뛴다.
+  // 이전 영상을 브라우저에 쌓아 두면 사용자가 보는 화면과 분석 시각이 멀어진다.
   let busy = false;
   const timer = setInterval(() => {
     if (busy || !video.videoWidth || video.readyState < 2) return;
@@ -117,6 +121,8 @@ export function useSnapshots(sources, api, focusedId) {
       try {
         const rows = await api("/cameras/snapshots?" + query, undefined, "GET", controller.signal);
         if (controller.signal.aborted) return;
+        // 서버에서 제외된 채널과 아직 결과가 없는 채널은 null로 갱신한다.
+        // 이 키를 생략하면 이전 상태와 병합할 때 예전 이미지가 그대로 남을 수 있다.
         const next = Object.fromEntries(entries.map(([id]) => [id, rows[id] ?? null]));
         setSnapshots((previous) => first ? next : { ...previous, ...next });
         // 응답이 끝난 뒤 다음 타이머를 예약한다. 느린 요청 위로 새 요청이 겹치지
@@ -158,6 +164,8 @@ function AnalysisOverlay({ snapshot, display }) {
     return () => observer.disconnect();
   }, []);
   const { width, height } = size;
+  // 워커는 원본 영상 너비와 높이로 나눈 좌표를 보낸다. 현재 SVG의 크기에 맞춰
+  // x와 y를 각각 복원하면 타일을 확대해도 상자와 관절의 상대 위치가 유지된다.
   const box = (values) => values.map((value, index) => value * (index % 2 ? height : width));
   return <>
     {display.label && snapshot.scene && <span className="scene-label">
@@ -241,6 +249,8 @@ export function FileAnalysis({ source, display, enabled, onError }) {
   const video = useRef(null);
   const cache = useRef(timeline);
   const { id, status } = source;
+  // 새 작업이 대기하는 동안 소스에 직전 실행 ID가 남을 수 있다.
+  // 새 ID가 확정되기 전까지는 이전 분석 결과를 재생 화면에서 제외한다.
   const run = ["queued", "starting"].includes(status) ? null : source.run_id;
   const running = ["queued", "starting", "running"].includes(status);
   cache.current = timeline;
@@ -249,6 +259,8 @@ export function FileAnalysis({ source, display, enabled, onError }) {
     if (!player?.requestVideoFrameCallback) return;
     let handle;
     const update = (_, frame) => {
+      // 브라우저의 재생 시각은 초, 워커가 기록한 time_ms는 밀리초다.
+      // 일시 정지나 탐색 후에도 화면에 표시된 프레임 시각으로 결과를 선택한다.
       setTime(frame.mediaTime * 1000);
       handle = player.requestVideoFrameCallback(update);
     };
@@ -259,6 +271,8 @@ export function FileAnalysis({ source, display, enabled, onError }) {
     if (!run) return;
     let cancelled = false;
     let timer;
+    // offset은 서버가 마지막으로 완전히 읽은 JSONL 줄 다음의 바이트 위치다.
+    // 새 분석 실행은 별도 파일에 기록되므로 이전 실행의 위치를 이어 쓰지 않는다.
     let offset = cache.current.run === run ? cache.current.offset : 0;
     const controller = new AbortController();
     async function poll() {
@@ -275,6 +289,8 @@ export function FileAnalysis({ source, display, enabled, onError }) {
             ...(current.run === run ? current.frames : []), ...data.frames,
           ], offset }));
         }
+        // 남은 이력이 있으면 즉시 다음 묶음을 요청한다. 실행 중인데 끝까지 읽었다면
+        // 새 기록을 기다리고, 실행이 종료된 뒤 빈 응답이 오면 조회를 마친다.
         if (data.frames.length || running) timer = setTimeout(poll, data.frames.length ? 0 : 100);
       } catch (error) {
         if (!cancelled) {

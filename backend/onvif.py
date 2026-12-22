@@ -46,6 +46,8 @@ def soap(session, endpoint, namespace, action, body, login, password, deadline):
       <s:Body>{body}</s:Body></s:Envelope>"""
     headers = {"Content-Type": f'application/soap+xml; charset=utf-8; action="{namespace}/{action}"'}
     try:
+        # SOAP 헤더에 인증 정보를 넣어 먼저 요청한다. 장비가 401 응답에서 HTTP Digest를
+        # 명시적으로 요구한 경우에만 HTTP 인증을 추가해 한 번 더 요청한다.
         for auth in (None, HTTPDigestAuth(login, password)):
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -82,6 +84,8 @@ def media_services(root):
 
 def checked_service(value, address, ports):
     try:
+        # 카메라가 알려 준 미디어 서비스 주소도 외부 입력이다. 계정 정보를 보내기 전에
+        # 처음 조회한 IP와 허용 포트에 속하는지 확인한다.
         url = urlsplit(value or "")
         port = url.port or (443 if url.scheme == "https" else 80)
         if (url.scheme in {"http", "https"} and url.hostname == str(address) and port in ports
@@ -95,6 +99,8 @@ def checked_service(value, address, ports):
 
 
 def discover(session, address, ports, service_port, login, password, selected):
+    # 각 포트와 서비스 조회에 같은 마감 시각을 넘긴다. 실패할 때마다 처음부터
+    # 대기 시간을 다시 부여하면 응답이 없는 카메라가 검색 자리를 오래 점유한다.
     deadline = monotonic() + 12
     host = f"[{address}]" if address.version == 6 else str(address)
     errors = []
@@ -108,6 +114,7 @@ def discover(session, address, ports, service_port, login, password, selected):
         except OnvifError as error:
             errors.append(str(error))
             services = []
+        # 서비스 목록에 미디어 항목을 싣지 않는 장비에서는 기능 조회 응답에서 주소를 찾는다.
         if not any(ns in {MEDIA, MEDIA2} for ns, _ in services):
             try:
                 caps = soap(session, endpoint, DEVICE, "GetCapabilities",
@@ -130,6 +137,8 @@ def discover(session, address, ports, service_port, login, password, selected):
                     resolution = profile.find(".//{*}Resolution")
                     width = resolution.findtext("{*}Width") if resolution is not None else None
                     height = resolution.findtext("{*}Height") if resolution is not None else None
+                    # 검색 단계에서는 이름과 해상도, 선택용 토큰만 돌려준다. 등록 단계에서는
+                    # 서버가 다시 조회한 프로필 중 서비스와 토큰이 모두 일치한 항목의 URI를 요청한다.
                     if selected:
                         if ns == MEDIA2:
                             setup = "<t:Protocol>RTSP</t:Protocol>"
@@ -168,6 +177,8 @@ def camera_stream(address, port, login, password, selection=None):
             result = discover(session, address, ports, port, login, password, selection)
         if selection is None:
             return result
+        # ONVIF 서비스와 실제 영상 포트는 다를 수 있다. 반환된 RTSP 주소의 허용 포트와
+        # IP를 다시 검사하고 첫 프레임까지 받아야 카메라 등록에 사용할 수 있다.
         public = public_rtsp_url(result)
         if direct_url(public).hostname != str(address):
             raise HTTPException(422, "ONVIF가 요청한 카메라와 다른 IP의 영상 주소를 반환했습니다.")

@@ -306,6 +306,8 @@ class TrackBehaviorBuffer:
 
     def _advance(self, tracks: list, kpt_map: dict, *, frame=None, features=None,
                  source_frame_missing=False, source_gap=0) -> dict:
+        # 추적기가 예측만으로 유지한 ID와 관절을 전혀 얻지 못한 ID는 이번 실측에서 뺀다.
+        # 아래 누락 처리에서 해당 시점에 0을 넣어 인물별 시간축을 맞춘다.
         observed_ids = set()
         for t in tracks:
             tid = t["track_id"]
@@ -349,6 +351,8 @@ class TrackBehaviorBuffer:
             if self.fast_theft_confirmation and not self.retry_missed_stride:
                 scheduled = self._next_inference.pop(tid, count)
                 due = due or scheduled < count
+            # 정기 추론과 도난 재확인은 서로 다른 일정이다. 재확인이 늦어졌다면 예정 시점
+            # 주변부터 현재까지 실측이 두 번 이상 있어야 하고, 허용 공백을 넘긴 예약은 버린다.
             early_check = self._theft_confirmation_due.get(tid)
             early_confirmation = False
             if early_check is not None and count >= early_check[0]:
@@ -370,6 +374,8 @@ class TrackBehaviorBuffer:
             if probe:
                 self._gap_probe.pop(tid)
             probe = probe and early_check is None and tid not in self._confirmed_action and not due
+            # 누락된 시점도 버퍼 한 칸을 차지한다. 시간 길이가 찼더라도 절반 이상이
+            # 실제 특징으로 채워져야 정기 추론과 추가 확인을 실행한다.
             if (len(self._bufs[tid]) == self.seq_len
                     and (due or early_confirmation or probe)
                     and sum(bool(item.any()) for item in self._bufs[tid]) >= self.seq_len * 0.5):
@@ -378,6 +384,8 @@ class TrackBehaviorBuffer:
                     self._next_inference[tid] = count + self.stride
                 self._theft_confirmation_due.pop(tid, None)
                 self.inference_count += 1
+                # 같은 추론에서 두 종류의 근거를 만든다. 연속 확인에는 이번 창의 원점수를 쓰고,
+                # 일반 표시에는 아래에서 과거 확률과 섞은 지수 이동 평균을 쓴다.
                 raw_label = int(probs.argmax())
                 raw_score = float(probs[raw_label])
                 if probe:
@@ -542,6 +550,8 @@ class TrackBehaviorBuffer:
         """규칙과 모델의 경쟁을 조정하는 데 별도로 정한 신뢰도 기준을 적용한다."""
         candidates = {}
         for tid in visible_predictions:
+            # 화면에 남아 있는 확정 행동과 이번 규칙의 근거가 순환하지 않게, 비교에는
+            # 저장해 둔 모델 확률을 쓴다. minimum은 이 비교에서만 쓰는 기준이다.
             prob = self._probs.get(tid)
             if prob is not None:
                 label = int(prob.argmax())
@@ -555,6 +565,8 @@ class TrackBehaviorBuffer:
 
     @torch.no_grad()
     def _infer_model(self, buf: deque, model: nn.Module) -> np.ndarray:
+        # 오래된 시점부터 쌓은 한 사람의 시퀀스 앞에 배치 축을 추가한다.
+        # 입력 형상은 (1, 시점 수, 특징 수)이며 마지막 softmax는 행동 클래스 축에 적용한다.
         seq = torch.from_numpy(np.stack(list(buf))).unsqueeze(0).to(self.device, dtype=torch.float32)
         prob = torch.softmax(model(seq), dim=1)[0]
         return prob.cpu().numpy()

@@ -119,6 +119,8 @@ async def private_response(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def invalid_input(request: Request, exc: RequestValidationError):
+    # 요청 본문에는 비밀번호나 카메라 주소가 들어갈 수 있다. 검증 오류에서 원래 입력값을
+    # 제외하고 화면에서 필드를 찾는 데 필요한 위치와 메시지만 반환한다.
     return JSONResponse({"detail": [
         {"loc": error["loc"], "msg": error["msg"]} for error in exc.errors()
     ]}, status_code=422)
@@ -154,6 +156,8 @@ def unauthorized():
 
 
 def session_digest(request: Request):
+    # 브라우저는 원본 세션 토큰을 보내고 DB는 해시를 보관한다. 쿠키의 존재만으로
+    # 사용자가 정해지지 않으며 lookup_user에서 세션 만료와 계정 상태를 다시 확인한다.
     token = request.cookies.get(SESSION_COOKIE, "")
     if not token or len(token) > 256:
         raise HTTPException(401, "로그인이 필요합니다.")
@@ -189,6 +193,8 @@ Owner = Annotated[dict, Depends(owner)]
 
 
 def worker(credentials: Credentials):
+    # 내부 API는 작업 프로세스의 공용 인증 정보를 검사한다. 특정 실행에 결과를
+    # 쓸 권한은 이 검사 뒤에 lock_run에서 실행별 토큰으로 한 번 더 확인한다.
     token = os.environ.get("CCTV_WORKER_TOKEN", "")
     if len(token) < 32:
         raise HTTPException(503, "Worker ingestion is disabled")
@@ -567,6 +573,8 @@ def kakao_callback(request: Request, db: Db, state: str = "", code: str = "", er
             response.delete_cookie(KAKAO_STATE_COOKIE, path=KAKAO_CALLBACK, samesite="lax")
         return response
 
+    # 연동을 시작한 브라우저의 쿠키와 돌아온 state를 먼저 대조한다. 일치한 경우에만
+    # DB에서 일회용 요청을 꺼내 그때 로그인했던 세션을 찾는다.
     cookie = request.cookies.get(KAKAO_STATE_COOKIE, "")
     state_hash = kakao_state_digest(state) if 0 < len(state) <= 128 else ""
     if not cookie or not state_hash or not secrets.compare_digest(kakao_state_digest(cookie), state_hash):
@@ -648,6 +656,8 @@ def enqueue(db, camera_id, settings):
     values = default.model_dump() | settings.model_dump(exclude_unset=True)
     values["behavior_model"] = normalize_behavior_model(values["behavior_model"])
     settings = AnalysisInput(**values)
+    # 기본 제공 모델과 장비 기본값 이외의 행동 모델은 이 카메라 소유자의 첨부 기록을
+    # 확인한다. 이름을 알고 있다는 이유만으로 다른 계정의 가중치를 선택할 수 없게 한다.
     if {settings.pose_model, settings.behavior_model}.intersection(retired_models()):
         raise HTTPException(409, "운영에서 제외된 모델입니다. 기본 모델을 선택하세요.")
     if db.execute("""
@@ -722,6 +732,8 @@ async def upload_camera(request: Request, user: Owner, db: Db,
     if UPLOAD_DIR.is_symlink():
         raise HTTPException(503, "영상 저장소를 사용할 수 없습니다.")
     UPLOAD_DIR.mkdir(mode=0o700, exist_ok=True)
+    # 원래 파일명은 화면 표시에 쓰고 디스크에는 서버가 만든 이름을 쓴다.
+    # 수신이 끝날 때까지 .part에 써서 불완전한 영상과 등록 가능한 MP4를 구분한다.
     identifier = uuid4()
     temp = UPLOAD_DIR / f"{identifier}.part"
     path = UPLOAD_DIR / f"{identifier}.mp4"
@@ -734,6 +746,8 @@ async def upload_camera(request: Request, user: Owner, db: Db,
                 size += len(chunk)
                 if size > MAX_VIDEO_BYTES:
                     raise HTTPException(413, "영상은 최대 256 MiB까지 등록할 수 있습니다.")
+                # 네트워크 조각 경계는 MP4 헤더 경계와 일치하지 않는다. 첫 12바이트만 모아
+                # 식별자를 확인하고, 용량 제한은 실제로 읽은 바이트를 누적해 검사한다.
                 if len(header) < 12:
                     header.extend(chunk[:12 - len(header)])
                 if len(header) == 12 and header[4:8] != b"ftyp":
@@ -842,6 +856,8 @@ async def webcam_frame(camera_id: UUID, request: Request, user: Owner, db: Db):
     if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
         raise HTTPException(415, "웹캠 프레임은 JPEG 형식이어야 합니다.")
 
+    # 같은 계정으로 여러 브라우저에 로그인해도 웹캠은 등록한 세션에서만 갱신한다.
+    # 저장하는 동안 카메라 행을 공유 잠금해 삭제와 마지막 프레임 쓰기가 엇갈리지 않게 한다.
     def save():
         row = db.execute("""
             SELECT id FROM cameras WHERE id = %s AND owner_id = %s AND webcam_session_id = %s
@@ -855,6 +871,8 @@ async def webcam_frame(camera_id: UUID, request: Request, user: Owner, db: Db):
     return Response(status_code=204)
 
 
+# 재분석과 소스 제거가 함께 쓰는 중단 절차다. 실행을 닫고 아직 실행으로 바뀌지 않은
+# 요청의 선점 토큰도 지워 늦게 준비된 워커가 이전 설정으로 시작하지 못하게 한다.
 def stop_analysis(db, camera_id):
     db.execute("""
         UPDATE inference_runs SET status = 'stopped', ended_at = clock_timestamp()
@@ -877,6 +895,8 @@ def remove_camera(camera_id: UUID, user: Owner, db: Db):
         raise HTTPException(404, "영상 소스를 찾을 수 없습니다.")
     stop_analysis(db, camera_id)
     db.execute("DELETE FROM rtsp_camera_registrations WHERE camera_id = %s", (camera_id,))
+    # 소스 제거 시에는 웹캠 사진, 최신 분석과 재생용 좌표 파일을 정리한다.
+    # 보관 중인 원본과 사건 클립의 삭제는 저장소 관리의 delete_storage에서 처리한다.
     frame_path(camera_id, "webcam.jpg").unlink(missing_ok=True)
     frame_path(camera_id, "analysis.json").unlink(missing_ok=True)
     for run in db.execute("SELECT id FROM inference_runs WHERE camera_id = %s", (camera_id,)):
@@ -924,12 +944,16 @@ def timeline(camera_id: UUID, run_id: UUID, user: User, db: Db,
     try:
         with frame_path(run_id, "timeline.jsonl").open("rb") as source:
             if offset:
+                # offset은 다음에 읽을 바이트 위치다. 앞 문자가 개행일 때만 재개해야
+                # UTF-8 문자나 JSON 객체의 중간에서 읽기 시작하는 일을 막을 수 있다.
                 source.seek(offset - 1)
                 if source.read(1) != b"\n":
                     raise HTTPException(416, "분석 영상 위치를 확인하세요.")
             end_offset = offset
             while source.tell() - offset < 512 * 1024:
                 line = source.readline(1024 * 1024 + 1)
+                # 워커가 한 줄을 쓰는 도중일 수 있다. 완성된 줄까지만 위치를 전진시켜
+                # 다음 요청이 미완성 줄의 처음부터 다시 읽도록 한다.
                 if not line.endswith(b"\n"):
                     break
                 entries.append(json.loads(line))
@@ -1058,6 +1082,8 @@ def cameras(user: User, db: Db, limit: Annotated[int, Query(ge=1, le=100)] = 50)
     """, (user["id"], user["session_id"], limit)).fetchall()
 
 
+# 실행을 만들기 전에는 선점 만료 시각을, 이후에는 실행의 임대 만료 시각을 본다.
+# 계속 수신해야 하는 활성 RTSP만 다시 대기열로 돌리고 나머지는 실패로 남긴다.
 def expire_jobs(db, camera_id=None):
     db.execute("""
         UPDATE analysis_jobs j
@@ -1099,6 +1125,8 @@ def resume_rtsp(db):
             with db.transaction():
                 resolve_source(source["username"], source)
                 settings = dict(source["settings"] or {})
+                # 작업 테이블에서 행동 기준은 별도 열이고 나머지 설정은 JSON이다.
+                # 두 값을 다시 합쳐야 재시작 후에도 이전 채널의 기준을 그대로 쓸 수 있다.
                 if source["threshold"] is not None:
                     settings["threshold"] = source["threshold"]
                 enqueue(db, source["id"], AnalysisInput(**settings))
@@ -1168,6 +1196,8 @@ def register_behavior_upload(db, owner_id, filename, temp, size, digest, archite
                       1, 30, HAND_FUSION_FEATURES if architecture == HAND_FUSION_NAME else 34]}))).fetchone()
         if artifact["role"] != "behavior":
             raise HTTPException(415, "이 파일은 행동 분류 가중치가 아닙니다.")
+        # 배포된 가중치와 내용이 같으면 기존 이름을 반환한다. 업로드 모델은 파일을
+        # 한 벌만 두고 각 소유자가 사용한 원본 파일명은 behavior_uploads에 따로 남긴다.
         if not artifact["name"].startswith(UPLOAD_PREFIX):
             return {"name": artifact["name"], "sha256": digest}
         if not path.exists():
@@ -1283,6 +1313,8 @@ def events(user: User, db: Db, camera_id: UUID | None = None,
            before: AwareDatetime | None = None, before_id: UUID | None = None,
            method: Literal["model", "rule", "hybrid"] | None = None,
            limit: Annotated[int, Query(ge=1, le=100)] = 50):
+    # 한 프레임에서 여러 사건이 생기면 감지 시각이 같을 수 있다. 마지막 행의 시각과
+    # ID를 정렬 순서 그대로 비교해 다음 페이지가 정확히 그 뒤에서 시작하도록 한다.
     if (before is None) != (before_id is None):
         raise HTTPException(422, "Provide before and before_id together")
     return db.execute("""
@@ -1355,6 +1387,8 @@ def remove_events(db, user, event_ids):
         raise HTTPException(404, "선택한 사건 중 조회할 수 없는 항목이 있습니다. 목록을 새로고침하세요.")
     db.execute('''UPDATE notification_deliveries SET status = 'cancelled', lease_token = NULL, lease_expires_at = NULL
                   WHERE event_id = ANY(%s) AND status IN ('queued', 'retry_wait', 'delivering')''', (event_ids,))
+    # 한 클립에 삭제하지 않은 다른 사건이 연결돼 있으면 파일을 보존한다.
+    # 남은 참조가 없는 클립만 deleting으로 바꾸고 실제 삭제는 커밋 뒤에 실행한다.
     clips = db.execute("""
         UPDATE media_assets m SET status = 'deleting'
         FROM event_media em, inference_runs r
@@ -1487,6 +1521,8 @@ def start_run(data: RunInput, authorized: Worker, db: Db):
             sample = source_path(source["source_storage_key"])
         except (ValueError, FileNotFoundError):
             raise HTTPException(404, "영상 파일을 찾을 수 없습니다.") from None
+    # 모델 준비 중에 사용자가 중단하거나 재분석을 요청했을 수 있다. 작업을 선점할 때
+    # 받은 토큰과 기준값, 만료 시각을 잠금 안에서 다시 확인한 뒤 실행을 만든다.
     if data.job_id is not None:
         job = db.execute("""
             SELECT id FROM analysis_jobs WHERE id = %s AND camera_id = %s
@@ -1514,6 +1550,8 @@ def start_run(data: RunInput, authorized: Worker, db: Db):
             RETURNING id, lease_token, lease_expires_at
         """, (data.camera_id, data.worker_id, Jsonb(data.model_dump(
             mode="json", exclude={"camera_id", "worker_id", "models", "job_id", "claim_token"})))).fetchone()
+        # 실행 당시의 기준값은 config_snapshot에, 실제 가중치 식별자는 run_models에
+        # 따로 남긴다. 장비의 기본 모델이 바뀌어도 과거 사건의 판정 조건을 조회할 수 있다.
         for role, model_id in data.models.items():
             db.execute("INSERT INTO run_models VALUES (%s, %s, %s)", (run["id"], role, model_id))
     except UniqueViolation:
@@ -1531,6 +1569,8 @@ def start_run(data: RunInput, authorized: Worker, db: Db):
             "source_storage_key": source["source_storage_key"], "shared_rtsp": url is not None}
 
 
+# 실행 행을 잠가 중단·종료와 결과 저장을 순서대로 처리한다. active=False여도
+# 실행 ID와 토큰은 검사하며, 허용할 종료 상태와 만료 여부는 호출부가 정한다.
 def lock_run(db, run_id, lease_token, *, active=True):
     row = db.execute("""
         SELECT r.status, r.config_snapshot, c.owner_id, r.camera_id, c.source_type,
@@ -1602,6 +1642,8 @@ def save_snapshot(run_id: UUID, data: SnapshotInput, authorized: Worker, db: Db)
     if len(payload) > 1024 * 1024:
         raise HTTPException(413, "분석 미리보기가 너무 큽니다.")
     replace_frame(run["camera_id"], "analysis.json", payload)
+    # 최신 미리보기는 카메라별 파일 하나를 교체한다. 파일 재생용 이력은 실행별로
+    # 좌표와 판정만 한 줄씩 덧붙여 프레임마다 JPEG가 중복 저장되지 않게 한다.
     if data.timeline:
         entry = {**data.snapshot, "run_id": str(run_id)}
         entry.pop("image", None)
@@ -1623,6 +1665,8 @@ def heartbeat(run_id: UUID, data: Lease, authorized: Worker, db: Db):
 @app.post("/internal/v1/runs/{run_id}/finish", status_code=204)
 def finish(run_id: UUID, data: RunFinish, authorized: Worker, db: Db):
     run = lock_run(db, run_id, data.lease_token, active=False)
+    # 응답 유실로 같은 종료 요청이 다시 도착해도 최초 종료 시각을 유지한다.
+    # 다른 상태로의 변경은 임대가 유효한 실행 중에만 허용한다.
     if run["status"] != data.status:
         if run["status"] != "running" or not run["lease_valid"]:
             raise HTTPException(409, "Run lease is no longer active")
@@ -1674,6 +1718,8 @@ def ingest(run_id: UUID, data: EventInput, authorized: Worker, db: Db, response:
         raise HTTPException(422, "The scoring model is not registered on this run") from None
     # 사건과 발송 요청은 같은 트랜잭션에서 저장한다. 외부 전송은 커밋 후
     # 알림 워커가 맡아 카카오 응답 시간이 영상 분석 요청에 더해지지 않게 한다.
+    # 이 단계에 도달하면 사건 행은 이미 생성됐다. 파일 알림 허용 여부와 모델의
+    # 알림 기준은 카카오 발송 요청을 추가할지에만 영향을 준다.
     notify_source = run["source_type"] in {"rtsp", "webcam"} or os.getenv("CCTV_KAKAO_INCLUDE_FILES") == "1"
     if notify_source and (data.detection_method != "model" or
                           data.model_score >= run["config_snapshot"].get("alert_threshold", 0.9)):
@@ -1723,6 +1769,8 @@ def store_event_clip(db, run_id, event_id, lease, duration_ms, data):
         with NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as output:
             temporary = output.name
             output.write(data)
+        # 완성된 클립만 최종 경로에 놓고 미디어 등록과 사건 연결을 함께 커밋한다.
+        # DB 저장이 실패하면 이번 요청이 옮긴 파일도 지워 경로만 남지 않게 한다.
         os.replace(temporary, path)
         placed = True
         media = db.execute("""

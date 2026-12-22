@@ -20,11 +20,15 @@ export function configuredSettings(models) {
 }
 
 export function settingsForSource(source, models = []) {
+  // 재분석 화면은 마지막 실행의 설정을 출발점으로 삼는다. 이전 버전에서 기록하지
+  // 않은 항목은 initialSettings에 남아 있는 기본값으로 채운다.
   const config = source.config_snapshot || {};
   const settings = { ...initialSettings };
   for (const key of Object.keys(settings)) {
     if (config[key] != null) settings[key] = config[key];
   }
+  // 실행 기록의 behavior_threshold가 새 작업 요청의 threshold에 대응한다.
+  // 사건 저장 기준인 event_threshold는 별개의 설정으로 유지한다.
   settings.threshold = config.behavior_threshold ?? settings.threshold;
   settings.behavior_model = source.behavior_model || settings.behavior_model;
   settings.pose_model = source.pose_model || settings.pose_model;
@@ -32,6 +36,8 @@ export function settingsForSource(source, models = []) {
   if (configured && !models.some((model) => model.name === settings.behavior_model)) {
     settings.behavior_model = configured.behavior_model;
   }
+  // 이전 포즈 모델을 더 이상 선택할 수 없을 때는 대체 모델에 맞는 사람 검출 기준도
+  // 함께 가져온다. 행동과 사건 임곗값은 이 과정에서 바꾸지 않는다.
   if (configured && !models.some((model) => model.name === settings.pose_model)) {
     settings.pose_model = configured.pose_model;
     settings.detection_confidence = configured.detection_confidence;

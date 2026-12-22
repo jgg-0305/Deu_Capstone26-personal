@@ -46,6 +46,8 @@ def prepare_pose(cap, count, pose, embedder):
 
 
 def detector_stats(boxes, candidates):
+    # 예측 상자마다 아직 배정하지 않은 정답 중 가장 많이 겹치는 상자를 찾는다.
+    # 한 정답을 여러 번 맞힌 것으로 세지 않도록 일치한 정답은 후보에서 뺀다.
     available=set(range(len(boxes)))
     hit=0
     for box,_,_ in candidates:
@@ -80,6 +82,8 @@ def replay(clip, cap, frames, tracks, events, detector, models):
         rows=[tracks.get(i,[]) for i in range(start,start+len(batch))]
         outputs=detector.detect_batch(batch, rows)
         for i,(frame, people, detections) in enumerate(zip(batch,rows,outputs),start):
+            # 상품 상자가 표시된 프레임에서만 검출기 통계를 낸다. 추적기는 라벨이 없는
+            # 프레임도 순서대로 받아야 사라지는 시점과 가림 길이를 계산할 수 있다.
             if i in truth:
                 strong_detections = [item for item in detections if item[1] >= .35]
                 stats['annotated_boxes']+=len(truth[i])
@@ -93,6 +97,8 @@ def replay(clip, cap, frames, tracks, events, detector, models):
                 raw=model.update(people,{t['track_id']:t['keypoints'] for t in people},i/3,frame=frame)
                 applicable=applicable_article_evidence(raw,evidence,people)
                 deferred=gates[name].update(raw,applicable,people,model.inference_origins,model.abn_conf_thr)
+                # 같은 예측으로 모델 단독, 상품 근거 적용, 흡연 보류까지 적용한 결과를 비교한다.
+                # 각 방식에서 같은 ID의 흡연 표시가 끊길 때만 해당 구간을 닫는다.
                 for mode, hidden in ((name,set()),(name+'_article_previous',applicable),
                                      (name+'_article',applicable | deferred)):
                     active={tid for tid,(label,score) in raw.items() if label==4 and score>=.6 and tid not in hidden}

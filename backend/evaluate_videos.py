@@ -51,6 +51,8 @@ def evaluate(args):
         if not cap.isOpened():
             raise RuntimeError(f'영상 열기 실패: {source.name}')
         fps = cap.get(cv2.CAP_PROP_FPS)
+        # 한 영상에서는 같은 추적 결과를 두 포즈 기반 행동 모델에 제공한다. 영상이
+        # 바뀌면 ID와 입력 창을 새로 만들고 장면 모델의 이전 특징도 비운다.
         tracker = HumanTracker()
         classifiers = {
             'v2': TrackBehaviorBuffer(str(ROOT / 'train/1_behavior/output/kpt_behavior.pth')),
@@ -78,6 +80,8 @@ def evaluate(args):
                     break
                 timestamp = cap.get(cv2.CAP_PROP_POS_MSEC)
                 if cached is not None:
+                    # 이 캐시에는 검출 기준을 넘긴 후보만 남아 있다. 기준을 높일 때는 다시 거를 수
+                    # 있지만 더 낮은 점수의 상자는 복구할 수 없어 위에서 설정을 제한한다.
                     record = cached[frame_count]
                     detections = [{**d, 'keypoints': np.array(d['keypoints'], dtype=np.float32) if d['keypoints'] is not None else None}
                                   for d in record['detections'] if d['conf'] >= args.confidence]
@@ -90,6 +94,8 @@ def evaluate(args):
                 ids.update(t['track_id'] for t in observed)
                 empty += not detections
                 visible += bool(observed)
+                # 한 장에서 실제로 관측한 사람이 한 명도 없고 추적 예측만 남은 경우를 센다.
+                # 검출이 없는 프레임과 겹칠 수 있어 두 항목을 더하면 중복될 수 있다.
                 predicted += bool(tracks) and not observed
                 results = {name: classifier.update(tracks, points) for name, classifier in classifiers.items()}
                 if rgb:
@@ -97,6 +103,8 @@ def evaluate(args):
                     results['rgb'] = {0: result} if result is not None else {}
                 for name, predictions in results.items():
                     distributions[name].update(str(value[0]) for value in predictions.values())
+                    # 60%는 가중치별 도난 반응 시점을 살피기 위한 오프라인 진단 기준이다. 여러 명이
+                    # 반응해도 한 장으로 세며 운영 워커의 90% 경보나 구간별 검출 건수와 구분한다.
                     if any(label == 6 and score >= .6 for label, score in predictions.values()):
                         target_frames[name].append(round(timestamp))
                 suspects = rule.update(observed, points, detected_objects, source_seconds=timestamp / 1000, include_lost=True)
@@ -125,6 +133,8 @@ def evaluate(args):
         if rgb:
             report['inference_calls']['rgb'] = rgb.inference_count
         reports.append(report)
+        # 프레임별 추적 기록과 누적 요약을 영상마다 기록해 중간에 멈춰도 완료한 영상의
+        # ID 변화와 모델 입력 상태를 조사할 수 있게 한다.
         write_json(output / f"{selected_video['id']}-trace.json", rows)
         write_json(output / 'results.json', {'settings': vars(args), 'videos': reports,
                                             'scope': '정답 구간 XML이 없는 진단 결과이며, 클래스별 정확도나 오탐률이 아닙니다.'})

@@ -48,6 +48,8 @@ def token_path(user_id):
 def store_tokens(user_id, tokens):
     path = token_path(user_id)
     SECRET_DIR.mkdir(mode=0o700, exist_ok=True)
+    # 토큰을 별도 파일에 끝까지 쓰고 동기화한 뒤 기존 파일과 교체한다.
+    # 갱신 중 다른 요청이 JSON의 일부만 읽는 상황을 피한다.
     with NamedTemporaryFile("w", encoding="utf-8", dir=SECRET_DIR, delete=False) as fp:
         temp = Path(fp.name)
         try:
@@ -92,6 +94,8 @@ def linked_tokens(user_id, subject):
     if os.name == "posix" and path.stat().st_mode & 0o077:
         raise KakaoError("unsafe_secret_permissions")
     tokens = json.loads(path.read_text(encoding="utf-8"))
+    # 파일명은 관제 사용자 ID를 기준으로 한다. 카카오 계정을 다시 연결했을 수 있어
+    # 발송을 예약한 계정과 파일 속 계정까지 일치하는지 확인한다.
     if not isinstance(tokens, dict) or tokens.get("subject") != subject:
         raise KakaoError("recipient_mismatch")
     return tokens
@@ -125,6 +129,7 @@ def refresh(session, tokens):
     result = request(session, "POST", TOKEN, data=data)
     if not result.get("access_token"):
         raise KakaoError("refresh_failed")
+    # 갱신 응답에 새 refresh_token이 없으면 다음 갱신에 쓸 기존 값을 보존한다.
     return {**tokens, "access_token": result["access_token"],
             "refresh_token": result.get("refresh_token") or tokens["refresh_token"]}
 
@@ -158,6 +163,8 @@ def send(session, event, link):
     try:
         result = request(session, "POST", MEMO, data=payload, headers=bearer(tokens))
     except KakaoError as error:
+        # 인증이 거절된 경우에만 토큰을 갱신하고 재전송한다. 갱신한 토큰으로 조회한 계정이
+        # 원래 수신자와 일치해야 파일을 교체하고 같은 메시지를 다시 보낼 수 있다.
         if str(error) != "http_401":
             raise
         tokens = refresh(session, tokens)
@@ -204,6 +211,8 @@ def claim(db):
 def finish(db, event, error):
     status = "sent" if error is None else (
         "retry_wait" if error.retry and event["attempt_count"] < event["max_attempts"] else "failed")
+    # 재시도할 수 있는 오류에도 횟수 제한을 둔다. 재시도 대기 간격은 1분부터
+    # 두 배씩 늘리되 15분을 넘기지 않고, 해당 임대를 가진 작업의 결과만 기록한다.
     delay = min(900, 60 * 2 ** min(4, event["attempt_count"] - 1))
     db.execute("""
         UPDATE notification_deliveries SET status = %s, last_error_code = %s,
@@ -221,6 +230,8 @@ def deliver_next(db, session, link):
         return False
     error = None
     with db.transaction():
+        # 선점한 뒤 실제 발송 전에 사용자가 연결을 끊을 수 있다. 연동·해제와 같은
+        # 사용자별 잠금을 얻은 뒤에도 발송 권한과 임대가 유효한지 다시 확인한다.
         lock_recipient(db, event["recipient_user_id"])
         if not db.execute("""
             SELECT 1 FROM notification_deliveries n JOIN oauth_accounts a ON a.id = n.oauth_account_id
@@ -267,6 +278,8 @@ def save_link(db, user_id, subject, tokens):
             WHERE oauth_accounts.user_id = EXCLUDED.user_id
             RETURNING id
         """, (user_id, subject, REF + str(user_id))).fetchone()
+        # 같은 카카오 계정이 이미 다른 관제 사용자에게 속하면 위의 조건부 갱신이
+        # 행을 반환하지 않는다. 이 경우 기존 연결과 로컬 토큰을 그대로 둔다.
         if not account:
             raise KakaoError("kakao_account_already_linked")
         db.execute("""

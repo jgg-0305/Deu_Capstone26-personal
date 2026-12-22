@@ -39,6 +39,8 @@ def annotations(clip):
                     active = True
                     if b.get('occluded') != '1' and coords[2] > coords[0] and coords[3] > coords[1]:
                         boxes[index].append(coords)
+                # 보이던 상품이 화면 밖으로 바뀐 첫 프레임을 기록한다. 이후 outside 표시가
+                # 반복돼도 다시 보일 때까지 같은 사라짐을 여러 번 세지 않는다.
                 elif active:
                     outside.append(index)
                     active = False
@@ -81,6 +83,8 @@ def choose(clips, label, limit):
 
 def prepare(clip, split, output, scratch, size):
     boxes, _, poses, actors = annotations(clip)
+    # 도난 영상에서는 상품 상자가 있는 시점을 우선 사용한다. 다른 행동에서는 손이
+    # 보이는 시점도 뽑아 상품이 없는 손 주변 장면을 학습할 수 있게 한다.
     if clip.label == 6:
         usable = sorted(boxes)[::2] if size == 160 else sorted(boxes)
     else:
@@ -100,6 +104,8 @@ def prepare(clip, split, output, scratch, size):
             if not ok:
                 continue
             h,w = frame.shape[:2]
+            # 입력 영역의 크기는 가장 가까운 시점에 표시된 인물 높이를 기준으로 한다.
+            # 실시간 검출과 같은 wrist_roi를 써서 손목과 팔꿈치 방향에 맞춰 영역을 잡는다.
             scale = actors[min(actors,key=lambda f:abs(i-f))] if actors else h*.35
             crops = []
             for side in ('Left','Right'):
@@ -114,6 +120,8 @@ def prepare(clip, split, output, scratch, size):
                     continue
                 labels=[]
                 for a,b,c,d in boxes.get(i,()):
+                    # 손 주변 영역 안에 상품 상자 면적의 70% 이상이 남을 때만 라벨을 만든다.
+                    # 교집합의 중심과 크기를 잘라낸 영상 기준으로 정규화해 YOLO 형식으로 기록한다.
                     l,t,r,bot=max(a,x1),max(b,y1),min(c,x2),min(d,y2)
                     if r<=l or bot<=t or (r-l)*(bot-t) < .7*(c-a)*(d-b):
                         continue

@@ -11,6 +11,8 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 IMAGE_LIMIT = 192 * 1024
+# 전송 전에는 3바이트가 4문자로 바뀌는 Base64의 패딩까지 계산하고,
+# 디코딩한 뒤에는 실제 JPEG 바이트 수를 기준으로 다시 제한한다.
 IMAGE_BASE64_LIMIT = 4 * ((IMAGE_LIMIT + 2) // 3)
 URL_TTL = 3600
 
@@ -59,6 +61,8 @@ def signed_url(event_id, stored_until):
         return None
     base, secret = config
     now = int(time.time())
+    # 알림이 늦게 전송되면 사진의 남은 보관 시간이 짧을 수 있다. 두 기한 중
+    # 빠른 시각을 서명에 넣고 보관 기한이 지났다면 사건 사진 링크를 생략한다.
     expires = min(int(stored_until.timestamp()), now + URL_TTL)
     if expires <= now:
         return None

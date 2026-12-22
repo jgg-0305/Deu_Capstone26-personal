@@ -42,6 +42,8 @@ def article_appearance(frame, box):
     if not crop.size:
         return None
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    # 조명에 따라 달라지는 명도는 빼고 색상과 채도의 분포를 비교한다.
+    # 상자 크기가 달라져도 비교할 수 있도록 각 구간의 픽셀 수를 비율로 바꾼다.
     histogram = cv2.calcHist([hsv], [0, 1], None, [8, 4], [0, 180, 0, 256]).flatten()
     return histogram / max(1., float(histogram.sum()))
 
@@ -61,6 +63,8 @@ class PocketRecheck:
 class Carry:
     origin: tuple
     offset: tuple
+    # last는 마지막으로 상품을 확인한 영상 시각(초)이다. weak_link나 광학 흐름으로
+    # 상자를 옮기면 box_slot만 전진하므로 가림 시간을 계산할 때 두 값을 구분한다.
     last: float
     appearance: np.ndarray
     box: tuple
@@ -78,6 +82,8 @@ class Carry:
     pocket_reacquired: bool = False
     resumed_close_hits: int | None = None
     last_appearance: np.ndarray | None = None
+    # box와 wrist는 중간 추정으로 바뀔 수 있다. 손을 바꾸거나 주머니를 재검사할 때는
+    # 마지막으로 직접 확인한 상품과 손목 위치를 함께 사용한다.
     observed_box: tuple | None = None
     observed_wrist: tuple | None = None
     observed_views: frozenset = frozenset()
@@ -292,6 +298,8 @@ class ArticleTracker:
         self.conventional_active = {tid: expiry for tid, expiry in self.conventional_active.items() if now <= expiry}
         strict_pocket = self.pocket_recovery and self.strict_concealment
         recover_compressed = strict_pocket and self.recover_compressed
+        # 아래 점수는 상품 검출 상자를 같은 손에 연결할 때 쓴다. 행동 분류와 경보에
+        # 사용하는 신뢰도 기준은 별도 단계에서 적용한다.
         reacquire_score = .42 if recover_compressed else .45
         carry_minimum = 3 if recover_compressed else 4
         carry_deadline = 5.35 if recover_compressed else 5.
@@ -325,6 +333,8 @@ class ArticleTracker:
             for wrist, hip in ((9, 11), (10, 12)):
                 if pts[wrist, 2] < .3:
                     continue
+                # 같은 사람의 양손이 서로 다른 상품을 들 수 있어 손목별로 이력을 관리한다.
+                # 이후 거리와 손목 대비 위치 차이는 사람 상자 높이를 1로 놓고 비교한다.
                 key = (tid, wrist)
                 x, y = pts[wrist, :2]
                 hip_distance = hypot(x-pts[hip, 0], y-pts[hip, 1])/scale if pts[hip, 2] >= .3 else None
@@ -400,12 +410,16 @@ class ArticleTracker:
                     resumed_carry = False
                     if state:
                         dx,dy=x-state.wrist[0],y-state.wrist[1]
+                        # 직전 상품 상자를 손목 이동량만큼 옮긴 뒤 겹침을 잰다. 손이 빠르게 움직여도
+                        # 손안에서 상품의 상대 위치가 유지되면 같은 상품을 우선할 수 있다.
                         predicted = tuple(c + (dx if j%2==0 else dy) for j,c in enumerate(state.box))
                         overlap = intersection_over_union(predicted,box)
                         if self.pocket_recovery and hip_center is not None:
                             item_hip = hypot(cx-hip_center[0], cy-hip_center[1])/scale
                             prior_area = (state.box[2]-state.box[0])*(state.box[3]-state.box[1])
                             area = (box[2]-box[0])*(box[3]-box[1])
+                            # 잠깐 끊긴 뒤 골반 가까이에 일부만 보인 경우다. 직전보다 상자 면적이
+                            # 줄었는지와 상품이 골반을 향해 이동했는지를 함께 확인한다.
                             pocket_reacquired = (
                                 state.hits >= recovery_hits and recovery_gap < now-state.last <= 1.06
                                 and score >= .45 and pts[wrist, 2] >= .55
@@ -417,6 +431,8 @@ class ArticleTracker:
                                          and state.maximum_item_hip_distance-item_hip >= .16))
                                 and .08*prior_area <= area <= .65*prior_area
                             )
+                            # 공백이 길면 비슷한 크기의 상품이 다시 보였을 때 운반 이력을 살린다.
+                            # 이후 골반 근처의 관측 횟수는 재연결한 시점부터 다시 센다.
                             resumed_carry = (
                                 strict_pocket and state.hits >= carry_minimum and 1.34 < now - state.last <= carry_deadline
                                 and state.last_item_hip_distance is not None
@@ -463,6 +479,8 @@ class ArticleTracker:
                     cost = (distance + .7*drift + .16*visual - .10*score - .10*overlap
                             - continuation - recovery_preference + wrist_penalty)
                     candidates.append((cost, key, index, (cx,cy), offset, pocket_reacquired, resumed_carry))
+        # 모든 손의 후보를 비용이 낮은 순서로 배정한다. 한 상품 상자는 한 번만 쓰고,
+        # 상품을 건넨 손도 이번 슬롯에서는 다른 상자를 배정받지 않도록 표시한다.
         matches, used, transferred_hands = {}, set(), set()
         for _, key, index, center, offset, pocket_reacquired, resumed_carry in sorted(candidates):
             previous_key = transfers.get((key, index))
@@ -497,6 +515,8 @@ class ArticleTracker:
                 index, center, offset, pocket_reacquired, resumed_carry = matches[key]
                 box, _, appearance = detections[index]
                 source_views = views[index] if views is not None else frozenset()
+                # linked는 이 시점에 손과 상품이 짝지어진 상태다. 새 궤적은 관측 한 건으로
+                # 출발하며, 상품이 더 이상 보이지 않을 때 아래에서 이동과 가림을 검사한다.
                 trace.update(result="linked", views=sorted(source_views),
                              pocket_transfer=(key, index) in transfers)
                 item_hip = hypot(center[0]-hip_center[0],center[1]-hip_center[1])/scale if hip_center is not None else None
@@ -522,6 +542,7 @@ class ArticleTracker:
                     state.resumed_close_hits = 0
                 if state.resumed_close_hits is not None:
                     state.resumed_close_hits = (state.resumed_close_hits + 1 if item_hip is not None and item_hip <= .17 else 0)
+                # 장기 비교용 분포는 서서히 갱신하고, 잘린 영역이 달라질 때 비교할 직전 분포도 따로 둔다.
                 state.appearance = .75 * state.appearance + .25 * appearance
                 state.last_appearance = appearance
                 state.observed_box, state.observed_wrist = box, (x, y)
@@ -532,6 +553,8 @@ class ArticleTracker:
                 if state.transferred:
                     state.pocket_hip = tuple(hip_center) if item_hip is not None and item_hip <= .11 else None
                 trace["hits"] = state.hits
+                # 처음 잡은 지점에서 가장 멀리 떨어진 거리를 저장한다. 손이 한자리에서
+                # 조금씩 흔들린 거리가 누적되어 운반 조건을 채우는 일을 막는다.
                 state.distance = max(state.distance, hypot(center[0]-state.origin[0], center[1]-state.origin[1])/scale)
                 if hip_distance is not None:
                     state.maximum_hip_distance = max(state.maximum_hip_distance or 0.,hip_distance)
@@ -611,6 +634,8 @@ class ArticleTracker:
                         state.bridge_frames += 1
                         self.bridged_frames += 1
                         continue
+                # 여기까지 왔다면 이번 슬롯에 궤적을 이어 줄 검출이나 광학 흐름이 없다.
+                # 손목과 상품의 골반 접근을 따로 계산해 어느 쪽에 이동 근거가 남았는지 확인한다.
                 wrist_approached = (state.last_hip_distance is not None and state.last_hip_distance <= .28
                                     and state.maximum_hip_distance - state.last_hip_distance >= .12)
                 item_approached = (state.hits >= 4 and state.last_item_hip_distance is not None
@@ -658,6 +683,8 @@ class ArticleTracker:
                         )
                 else:
                     concealment = conventional_concealment
+                # 일반 운반 경로는 위에서 손목 거리를 이미 검사했다. 재검출 경로에는 현재
+                # 손목의 near_hip 조건도 필요하므로 로그의 carry_conditions만으로는 확정할 수 없다.
                 confirmed = confirmed_conventional or (near_hip and concealment)
                 if confirmed_conventional:
                     self.conventional_active[key[0]] = now + 2.0
@@ -806,6 +833,8 @@ class ArticleDetector:
         predictions = detection_rows(self._predict(crops, fast=fast))
         for compact, roi in view_order:
             i, (left, top, right, bottom) = roi
+            # 정사각형 입력을 원본 좌표로 되돌린다. 가장자리에서 잘린 영역은 가로와 세로의
+            # 배율이 다를 수 있으므로 두 축을 따로 복원한 뒤 원점을 더한다.
             sx, sy = (right-left)/self.size, (bottom-top)/self.size
             for x1, y1, x2, y2, score, _ in predictions[rois[roi]]:
                 box = (left+sx*x1, top+sy*y1, left+sx*x2, top+sy*y2)
@@ -816,6 +845,8 @@ class ArticleDetector:
                             or hypot((box[0]+box[2])/2-point[0], (box[1]+box[3])/2-point[1]) > .08 * scale):
                         continue
                 all_boxes[compact][i].append((box, score))
+        # 양손의 검색 영역이 겹치면 같은 상품이 여러 번 검출된다. 일반·근접 보기별로
+        # 중복을 먼저 제거해 이후 병합할 때 어느 보기에서 검출했는지 남긴다.
         for groups in all_boxes.values():
             for i, (frame, boxes) in enumerate(zip(frames, groups)):
                 kept = []

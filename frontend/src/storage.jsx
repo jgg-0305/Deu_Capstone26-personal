@@ -53,12 +53,16 @@ export function Storage({ api, revision, canWrite, onError, notify, refresh }) {
   async function purge(source) {
     setBusy(true);
     try {
+      // 한 번의 삭제로 해제되는 용량은 다른 소스의 원본 공유 여부와 파일 잠금에 따라
+      // 달라진다. 화면에 보인 예상 용량 대신 서버가 실제 정리한 바이트와 보류 건수를 쓴다.
       const result = await api("/storage/" + source.id, undefined, "DELETE");
       setTarget(null);
       notify(`${sizeText(result.freed_bytes)}를 정리했습니다. ` +
         (result.pending_files ? "사용 중이거나 지울 수 없는 파일이 남았습니다. 잠시 후 정리 재시도를 눌러주세요." : "영상 소스와 관련 사건이 삭제됐습니다.") +
         (result.shared_video_kept ? " 다른 소스가 사용하는 원본은 유지했습니다." : "") +
         (result.sample_kept ? " 기본 샘플 파일은 유지했습니다." : ""));
+      // 저장 목록은 남은 파일을 보여 주고 관제 목록은 사용 가능한 소스를 보여 준다.
+      // 두 화면 모두 갱신해야 삭제한 소스와 정리 대기 파일이 각 화면에 맞게 표시된다.
       await Promise.all([load(), refresh()]);
     } catch (error) { onError(error); }
     finally { setBusy(false); }

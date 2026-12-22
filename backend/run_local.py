@@ -80,6 +80,8 @@ def configure_status_cache(env, disabled):
         url = LOCAL_REDIS_URL
     if not url:
         return
+    # PING이 일시적으로 실패해도 설정 주소를 API에 전달한다. API가 로컬 스냅샷을
+    # 읽다가 Redis 접속을 재시도할 수 있어 카메라 분석을 다시 시작할 필요가 없다.
     env["CCTV_REDIS_URL"] = url
     ready = redis_ready(url)
     # 로컬 기본 포트에 연결할 때만 Redis 서비스의 자동 기동을 시도한다.
@@ -104,6 +106,8 @@ def main():
         parser.error("Build the frontend with npm --prefix frontend run build.")
     migrate()
     register_models()
+    # API와 워커는 같은 내부 인증 토큰을 사용해야 한다. 외부에서 지정한 값은 유지하고
+    # 값이 없을 때만 이번 실행의 자식 프로세스들이 함께 쓸 토큰을 만든다.
     env = os.environ.copy()
     env.setdefault("CCTV_WORKER_TOKEN", secrets.token_urlsafe(32))
     if len(env["CCTV_WORKER_TOKEN"]) < 32:
@@ -133,6 +137,8 @@ def main():
     if env.get("CCTV_KAKAO_LINK_URL") and not kakao_link:
         print("카카오톡 발송 주소가 올바르지 않아 알림 워커를 시작하지 않습니다.", flush=True)
     try:
+        # 서버 프로세스가 떠도 DB 준비가 끝나지 않았을 수 있다. 준비 응답을 받은 뒤
+        # 분석·알림 워커를 띄워 시작 직후의 연결 실패와 재시작을 줄인다.
         for _ in range(50):
             if api.poll() is not None:
                 raise RuntimeError("Web API exited before startup.")
@@ -148,8 +154,12 @@ def main():
             gateway = photo_gateway(0, args.port)
             Thread(target=gateway.serve_forever, daemon=True).start()
             print(f"카카오톡 사진 게이트웨이: 127.0.0.1:{gateway.server_port}", flush=True)
+            # 터널은 로컬 사진 게이트웨이의 포트만 알면 된다. 카메라 인증 정보와 DB 주소 등
+            # CCTV_ 환경 변수를 터널 프로세스가 상속하지 않게 한다.
             ngrok_env = {key: value for key, value in env.items() if not key.startswith("CCTV_")}
         worker_retry = 0.0
+        # 분석·알림·터널의 재시작 시각을 따로 관리한다. 한 프로세스의 대기 시간 동안에도
+        # 나머지 상태를 확인하고, API가 종료되면 모두 정리한다.
         while api.poll() is None:
             now = time.monotonic()
             if tunnel is not None and tunnel.poll() is not None:
@@ -180,6 +190,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        # 이번 실행기가 직접 띄운 자식만 종료한다. 외부 서비스로 시작한 Redis는 계속 실행된다.
         for process in (notifier, worker, tunnel, api):
             if process is not None and process.poll() is None:
                 process.terminate()

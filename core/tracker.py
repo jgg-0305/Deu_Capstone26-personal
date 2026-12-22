@@ -43,6 +43,8 @@ class LiveTracker(Tracker):
         visible = (old[:, 2] >= .6) & (new[:, 2] >= .6)
         if visible.sum() < 3:
             return False
+        # 각 시점의 상자 중심과 높이를 기준으로 몸통 관절을 비교한다. 양쪽에서 확인된
+        # 관절 중 하나라도 크게 어긋나면 평균값에 가려지지 않도록 최댓값으로 판정한다.
         offsets = (old[visible, :2] - old_center) / old_height - (new[visible, :2] - center) / height
         return np.linalg.norm(offsets, axis=1).max() <= .15
 
@@ -178,6 +180,8 @@ class HumanTracker:
     def _reuse_embedding(self, raw):
         # 후보가 하나이고 직전의 확정 트랙과 크게 겹칠 때만 기존 외형을 짧게 재사용한다.
         tracks = self.tracker.tracker.tracks
+        # 외형을 계속 복사하면 화면에 다른 사람이 들어와도 비교할 새 특징이 없다.
+        # 연속 재사용을 제한해 위치가 안정적인 동안에도 주기적으로 외형을 다시 추출한다.
         if self._consecutive_reuses >= 2 or len(raw) != 1 or raw[0][1] < .60:
             return None
         recent = [track for track in tracks if track.time_since_update <= 2]
@@ -238,6 +242,8 @@ class HumanTracker:
             # 연속 프레임에서 충분히 관측되지 않은 잠정 트랙은 제외
             if not t.is_confirmed():
                 continue
+            # missing_frames는 추적기가 갱신된 횟수를 기준으로 센다. 수신 대기열에서
+            # 미리 버린 프레임 수는 여기에 포함되지 않아 영상 시각의 공백과 다를 수 있다.
             observed = t.time_since_update == 0
             # 관절과 정규화 상자는 같은 검출에서 가져와 다른 사람의 관절이 섞이지 않게 한다.
             ltrb = t.to_ltrb(orig=True) if observed else t.to_ltrb()

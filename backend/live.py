@@ -99,12 +99,16 @@ async def frames(url, authorized):
         checked = started = monotonic()
         sequence = 0
         while not source.stopped.is_set():
+            # 장시간 열린 영상 요청에도 로그아웃이나 카메라 삭제를 반영한다. 모든 프레임마다
+            # DB를 확인하는 부담을 줄이기 위해 일정 간격으로 접근 권한을 다시 조회한다.
             if monotonic() - checked >= 10:
                 if not await anyio.to_thread.run_sync(authorized):
                     return
                 checked = monotonic()
             frame = await anyio.to_thread.run_sync(source.next_frame, sequence)
             if frame is None:
+                # 처음부터 한 장도 받지 못했을 때만 연결 대기를 끝낸다. 재생 중 잠깐 끊기면
+                # 같은 수신기가 다시 연결될 때까지 다음 시퀀스를 기다린다.
                 if sequence == 0 and monotonic() - started >= 12:
                     return
                 continue
@@ -137,6 +141,8 @@ async def analysis_frames(url, *, planar=False):
                 parts = await anyio.to_thread.run_sync(frame.analysis_parts)
             else:
                 parts = (await anyio.to_thread.run_sync(frame.raw),)
+            # 한 프레임의 모든 조각을 합친 길이를 보낸다. 각 yield와 워커의 읽기 경계가
+            # 달라도 워커는 이 길이만큼 읽고 나서 다음 프레임 헤더로 넘어간다.
             yield HEADER.pack(sum(map(len, parts)), frame.generation, frame.pts, frame.image.width, frame.image.height)
             for part in parts:
                 yield part

@@ -26,6 +26,8 @@ from core.kpt_behavior_classifier import TrackBehaviorBuffer
 def load_features(folder, row):
     with np.load(folder / row["path"], allow_pickle=False) as cached:
         tracks = defaultdict(dict)
+        # 이 특징 파일의 ids 열은 (프레임 번호, 추적 ID) 순서다. prepare_hand에서
+        # 저장하는 자료와 열 순서가 반대이므로 아래에서 ID를 먼저 찾는 사전으로 변환한다.
         for (frame, tid), box, vector in zip(cached["ids"], cached["boxes"], cached["x"]):
             if vector[:34].any():
                 tracks[int(tid)][int(frame)] = (box, vector)
@@ -37,6 +39,8 @@ def actor_intervals(events, tracks):
     for actor, start, end, end_actor in events:
         if actor >= 0:
             intervals[actor].append((start, end))
+        # 시작 인물을 못 찾았을 때만 종료 시점 ID로 보완한다. 해당 ID에 한 입력 창 분량의
+        # 관측이 있는지 먼저 확인하고, 실제 시간 연속성은 samples_for_track에서 검사한다.
         elif end_actor >= 0 and len(tracks[end_actor]) >= 30:
             intervals[end_actor].append((start, end))
     return intervals
@@ -52,6 +56,8 @@ def samples_for_track(positions, stride):
         if age < 30 or age % stride:
             continue
         indexes = range(frame - 29, frame + 1)
+        # 시점이 30개인 창에서 실제 관절이 있는 시점도 따로 센다. 이 18개 기준은
+        # 미세 조정용 표본을 고르는 조건이며 실시간 행동 분류의 유효 비율과 구분한다.
         if sum(i in positions for i in indexes) < 18:
             continue
         yield frame
@@ -71,6 +77,8 @@ def distant_bystander(frame, positions, actor_positions):
         actor = actor_positions[i][0]
         center_offset = (b[:2] + b[2:] - actor[:2] - actor[2:]) / 2
         comparable.append(np.linalg.norm(center_offset) >= .90 * max(1., actor[3] - actor[1]))
+    # 두 사람이 동시에 보인 시점이 충분하고 그때마다 충분히 떨어져 있어야 한다.
+    # 한 번이라도 가까이 접근했다면 사건에 관여했을 가능성이 있어 정상 예시에서 뺀다.
     return len(comparable) >= 24 and all(comparable)
 
 
@@ -81,6 +89,8 @@ def training_windows(folder, rows):
         tracks, events = load_features(folder, row)
         aligned = actor_intervals(events, tracks)
         normal_end = min(e[1] for e in events) - 9
+        # 시작과 종료 중 한쪽에만 연결된 ID도 사건 당사자일 수 있다. 주변 인물을
+        # 정상 예시로 추가할 때 두 시점의 후보를 모두 제외한다.
         possible_actors = {e[i] for e in events for i in (0, 3) if e[i] >= 0}
         for tid, positions in tracks.items():
             stride = 3 if tid in aligned else 12
@@ -123,6 +133,8 @@ def validation_windows(folder, rows):
 def validation_metrics(model, validation, temperatures):
     model.eval()
     inputs, index, expected = validation
+    # 같은 검증 자료의 모델 출력을 한 번 계산해 재사용한다. 각 온도에서 확률과
+    # 이동 평균을 새로 계산하고 동일한 0.90 기준을 적용해 결과를 비교한다.
     logits = torch.cat([model(batch.cuda().float()).cpu() for batch in inputs.split(96)])
     result = []
     for temperature in temperatures:
@@ -141,6 +153,8 @@ def validation_metrics(model, validation, temperatures):
             if label == 0 or score[label] < .90:
                 continue
             truth, events = expected[clip]
+            # 정답과 행동·인물·시각이 모두 맞아야 검출이다. 같은 클립과 행동의 반복은
+            # 집합에서 한 번만 세며, 다른 시점에 낸 잘못된 경보도 별도 집합에 남긴다.
             if label == truth and any(tid == actor and begin <= frame <= end for actor, begin, end, _ in events):
                 detected.add((clip, label))
             else:
@@ -158,6 +172,8 @@ def validation_metrics(model, validation, temperatures):
 
 def save_calibrated(model, metadata, temperature, target):
     state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+    # 두 분기의 출력을 더한 뒤 온도로 나누는 연산을 각 분기의 마지막 선형층에
+    # 반영한다. 복사한 가중치와 편향만 바꿔 검증 중인 모델은 그대로 유지한다.
     for name in ("pose.head.3", "residual.1"):
         for suffix in ("weight", "bias"):
             state[f"{name}.{suffix}"].div_(temperature)

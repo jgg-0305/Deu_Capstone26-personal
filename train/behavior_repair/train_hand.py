@@ -40,6 +40,8 @@ def windows(root, rows):
         tracks, events, _, _ = load_clip(root, row)
         if not events:
             continue
+        # 3 FPS 영상에서 첫 사건 시작 직전 6프레임은 동작이 이미 시작됐을 수 있다.
+        # 그보다 앞선 구간만 정상 예시로 쓰고 사건 경계와 종료 후 구간은 제외한다.
         normal_before = min(event[1] for event in events)-6
         for tid in {event[0] for event in events if event[0] >= 0 and not event[3]}:
             positions = tracks[tid]
@@ -48,6 +50,8 @@ def windows(root, rows):
             empty = np.zeros(INPUT_SIZE, np.float16)
             intervals = [(start, end) for actor, start, end, conflict in events if actor == tid and not conflict]
             for frame, _ in inference_windows(poses):
+                # 30프레임 창의 마지막 시점이 이 인물의 사건 구간에 속하는지를 기준으로 분류한다.
+                # 누락된 시점은 0으로 채워 손을 움직이는 데 걸린 시간과 관측 간격을 유지한다.
                 label = row['label'] if any(s <= frame <= e for s, e in intervals) else 0 if frame < normal_before else None
                 if label is not None:
                     inputs.append(np.stack([positions[i][1] if i in positions else empty for i in range(frame-29, frame+1)]))
@@ -83,6 +87,8 @@ def summarize_stream(root, rows, models):
             model.reset()
             counts, pre, pocket, quality = Counter(), Counter(), Counter(), Counter()
             for i in range(count):
+                # 한 자료에서 포즈 모델은 앞 34개만, 손 결합 모델은 전체 특징을 꺼낸다.
+                # 이미 좌표가 정규화된 특징을 전달하므로 아래 상자에는 형식상 필요한 값만 넣는다.
                 values = {tid: x[:model.feature_size] for tid, x in frames[i].items()}
                 observed = [{'track_id': tid, 'bbox': [0, 0, 1, 1]} for tid in values]
                 pred = model.update(observed, {}, source_seconds=i/3, features=values)
@@ -96,6 +102,8 @@ def summarize_stream(root, rows, models):
                         label = LABELS[result[0]]
                     if begin <= i <= end:
                         counts[label] += 1
+                        # 예측이 비어 있으면 먼저 XML과 ID의 대응 여부, 그 시점의 실측, 버퍼 준비 상태를
+                        # 나눠 센다. 관절이 보였을 때는 두 손의 유효 표시로 손 입력 누락도 따로 집계한다.
                         if tid < 0:
                             quality['unmatched_xml_actor'] += 1
                         elif tid not in values:
@@ -131,6 +139,8 @@ def main():
     rows = json.loads((args.out/'manifest.json').read_text('utf-8'))
     splits = {name: [r for r in rows if r['split'] == name]
               for name in ('train', 'val', 'test', 'diagnostic')}
+    # 같은 촬영에서 얻은 서로 다른 클립이 학습과 평가 양쪽에 포함되면 장면을
+    # 기억한 효과가 섞인다. 진단용 영상을 포함해 촬영 그룹이 겹치면 중단한다.
     group_sets = [{r['group'] for r in split} for split in splits.values()]
     if not all(splits.values()) or sum(map(len, group_sets)) != len(set.union(*group_sets)):
         raise ValueError('Missing split or overlapping filming groups')
@@ -149,6 +159,8 @@ def main():
     base_validation = classify(model.pose, val, False)['macro_f1']
     print(f'Training windows: {len(train)}, validation windows: {len(val)}, '
           f'pose validation Macro-F1: {base_validation:.4f}', flush=True)
+    # 표본이 적은 클래스의 손실 가중치를 높인다. 중앙값 대비 빈도의 역비율에
+    # 제곱근을 적용해 희소한 클래스의 가중치가 지나치게 커지는 것을 줄인다.
     loss = nn.CrossEntropyLoss(weight=(counts.float().median()/counts.float()).sqrt().cuda(), label_smoothing=.02)
     loader = DataLoader(train, batch_size=48, shuffle=True)
     checkpoint = args.out/'hand_fusion_3fps.pth'
@@ -165,6 +177,8 @@ def main():
             context = x[..., 34:]
             # 한 종류의 단서에 의존하지 않도록 일부 트랙에서 주변 영상 특징을 제외한다.
             context[torch.rand(len(x), device=x.device) < .1] = 0
+            # 앞 16개의 양손 좌표·거리 특징은 유지하고 픽셀 밝기만 조절한다.
+            # 같은 시퀀스의 모든 시점에 같은 배율을 곱해 인위적인 깜빡임을 피한다.
             context[..., 16:] *= torch.empty(len(x), 1, 1, device=x.device).uniform_(.8, 1.2)
             optimizer.zero_grad(set_to_none=True)
             loss(model(x), y).backward()

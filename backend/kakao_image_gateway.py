@@ -48,6 +48,8 @@ class PhotoHandler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(404)
             return
+        # 외부 요청에서 검증을 통과한 사진 경로와 두 매개변수만 새 요청으로 만든다.
+        # 접속 대상은 로컬 API에 고정하고 서명과 만료 시각의 실제 검증은 API가 맡는다.
         upstream = HTTPConnection("127.0.0.1", self.server.api_port, timeout=3)
         try:
             query = urlencode({"expires": expires[0], "sig": sig[0]})
@@ -56,6 +58,7 @@ class PhotoHandler(BaseHTTPRequestHandler):
             if response.status != 200 or response.getheader("Content-Type") != "image/jpeg":
                 self.send_error(404)
                 return
+            # 허용량보다 한 바이트 더 읽으면 한도에 정확히 맞는 사진과 잘린 응답을 구별할 수 있다.
             body = response.read(IMAGE_LIMIT + 1)
         except (OSError, HTTPException):
             self.send_error(502)
@@ -71,6 +74,7 @@ class PhotoHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
+        # HEAD도 GET과 같은 검사를 거쳐 사진 길이를 알려 주되 본문 전송은 생략한다.
         if self.command == "GET":
             self.wfile.write(body)
 

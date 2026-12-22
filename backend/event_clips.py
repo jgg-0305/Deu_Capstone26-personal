@@ -20,6 +20,8 @@ FRAME_MS = 200
 
 def encode_clip(ffmpeg, frames, start, end):
     timestamps = [timestamp for timestamp, _ in frames]
+    # 수신 간격이 일정하지 않은 웹캠 프레임을 5 FPS로 맞춘다. 출력 시각까지 들어온
+    # 마지막 사진을 골라 중간 프레임이 비어도 클립이 빨리 재생되지 않게 한다.
     images = b"".join(frames[bisect_right(timestamps, timestamp) - 1][1]
                       for timestamp in range(start, end + 1, FRAME_MS))
     with TemporaryDirectory() as directory:
@@ -57,6 +59,7 @@ class LiveEventClips:
         if self.ffmpeg and (not self.frames or timestamp - self.frames[-1][0] >= FRAME_MS):
             height, width = frame.shape[:2]
             scale = min(1, 640 / width, 480 / height)
+            # 아래 인코더의 yuv420p 형식에 맞게 축소한 가로와 세로를 각각 짝수로 맞춘다.
             size = (max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2))
             try:
                 image = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
@@ -65,6 +68,8 @@ class LiveEventClips:
                     self.frames.append((timestamp, jpeg.tobytes()))
             except cv2.error:
                 pass
+        # 사건 전 영상은 이미 버퍼에 있다. 사건 후 구간까지 들어왔는지 영상 시각으로
+        # 확인한 뒤 저장을 요청해 추론에 걸린 시간이 클립 길이에 영향을 주지 않게 한다.
         while self.pending and self.pending[0][0] + POST_MS <= timestamp:
             self.submit(*self.pending.pop(0))
 
@@ -78,6 +83,8 @@ class LiveEventClips:
         start = max(self.frames[0][0], timestamp - PRE_MS) if self.frames else timestamp
         end = min(self.frames[-1][0], timestamp + POST_MS) if self.frames else timestamp
         frames = tuple((time, image) for time, image in self.frames if time <= end)
+        # 대기열이 가득 차면 이미 등록된 사건은 유지하고 이 클립 저장만 건너뛴다.
+        # 분석 스레드는 인코더가 자리를 비울 때까지 기다리지 않는다.
         if not self.slots.acquire(blocking=False):
             print("사건 클립 저장 대기열이 가득 찼습니다.", flush=True)
             return
@@ -105,6 +112,8 @@ class LiveEventClips:
             self.slots.release()
 
     def reset(self):
+        # 수신 종료나 재접속 때는 확보된 구간까지만 제출한다. 이전 연결의 사진과
+        # 새 연결의 사진이 한 영상에 섞이지 않게 제출 후 버퍼를 비운다.
         for timestamp, event_ids in self.pending:
             self.submit(timestamp, event_ids)
         self.pending.clear()

@@ -244,6 +244,8 @@ class WorkerClient:
         self.session.headers["Authorization"] = f"Bearer {token}"
 
     def request(self, method, path, body=None):
+        # 같은 작업의 내부 요청은 연결을 재사용한다. 인증 헤더를 붙인 요청은 리디렉션을
+        # 따라가지 않으며 본문이 없는 성공 응답은 JSON 변환을 건너뛴다.
         response = self.session.request(method, self.url + "/internal/v1" + path,
                                         json=body, timeout=(5, 15), allow_redirects=False)
         if not response.ok or response.is_redirect:
@@ -257,6 +259,8 @@ class WorkerClient:
                 headers={"Authorization": f"Bearer {self.token}", "X-CCTV-Lease": lease},
                 timeout=(5, 12), allow_redirects=False,
             ) as response:
+                # 공유 녹화에서 가져온 영상은 길이 헤더, 바이트 수, MP4 식별자를 함께 확인한다.
+                # 조건을 만족하지 못하면 호출부가 클립을 가져오지 못한 경우로 처리한다.
                 if response.status_code == 200 and 12 <= len(response.content) <= MAX_CLIP_BYTES:
                     duration = int(response.headers["X-CCTV-Clip-Duration"])
                     if 0 < duration <= 16_000 and response.content[4:8] == b"ftyp":
@@ -277,6 +281,8 @@ class WorkerClient:
             raise WorkerError(path, response.status_code)
 
 
+# 크기와 나노초 단위 수정 시각도 캐시 키에 포함한다. 여러 채널에서 같은 파일을
+# 열 때는 해시를 재사용하고, 같은 경로의 파일 정보가 바뀌면 다시 읽는다.
 @lru_cache(maxsize=16)
 def model_digest(path, size, mtime_ns):
     with path.open("rb") as file:
@@ -299,6 +305,8 @@ def checkpoint_digest(path):
 
 def verified_models(api, behavior_model, pose_model="human_pose"):
     manifest = json.loads((ROOT / "docs/design/model-manifest.json").read_text(encoding="utf-8"))
+    # 디스크의 가중치, 배포 목록의 해시, 서버에 등록된 역할을 대조한다. paths는
+    # 추론기가 열 파일이고 ids는 이 실행에서 사용한 모델을 DB에 기록할 식별자다.
     registered = {(item["name"], item["sha256"]): item for item in api.request("GET", "/models")}
     roles = {pose_model: "pose", "store_objects": "object", behavior_model: "behavior"}
     paths, ids = {}, {}
@@ -320,6 +328,8 @@ def verified_models(api, behavior_model, pose_model="human_pose"):
             raise ModelError(f"{artifact['id']} 모델의 해시 또는 등록 정보가 일치하지 않습니다.")
         paths[role], ids[role] = str(path), model["id"]
     if behavior_model.startswith(UPLOAD_PREFIX):
+        # 사용자가 올린 행동 모델은 배포 목록 밖에 있다. 등록명에서 해시를 얻어 저장 경로를
+        # 구성하고 실제 파일의 해시까지 맞는지 확인한 다음에만 추론기에 전달한다.
         digest = behavior_model.removeprefix(UPLOAD_PREFIX)
         model = registered.get((behavior_model, digest))
         if (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
@@ -339,6 +349,8 @@ def verified_models(api, behavior_model, pose_model="human_pose"):
 
 @contextmanager
 def source_frames(run, camera_id, api, path, lease, *, keep_pending=None, frame_stats=None, reserve_slots=None):
+    # 세 입력은 모두 (영상, 밀리초 시각)을 제공한다. 웹캠은 브라우저가 보낸 최신 사진,
+    # RTSP는 공유 수신기, 파일은 이 작업이 직접 연 디코더에서 읽는다.
     source_type = run["source_type"]
     if source_type == "webcam":
         yield webcam_frames(camera_id)
@@ -371,6 +383,8 @@ def capture_frames(capture):
         ok, frame = capture.read()
         if not ok:
             return
+        # 영상 첫 장의 0은 정상적인 시작 시각이다. 이후에도 0이거나 시각이 유효하지 않으면
+        # 프레임 번호와 FPS로 위치를 복구해 처리 속도가 영상 시간에 섞이지 않게 한다.
         pts = capture.get(cv2.CAP_PROP_POS_MSEC)
         if not math.isfinite(pts) or pts < 0 or (index and pts == 0):
             pts = index * 1000 / fps
@@ -527,8 +541,12 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None, reserv
                         if len(header) != HEADER.size:
                             break
                         size, generation, pts, width, height = HEADER.unpack(header)
+                        # 길이 0은 공유 수신기가 새 표본을 기다리는 동안 보내는 연결 유지 신호다.
+                        # 실제 프레임을 받은 횟수나 대기열에 넣을 표본으로 세지 않는다.
                         if not size:
                             continue
+                        # 요청에서 YUV를 허용해도 원본에 따라 BGR이 올 수 있다. 가로·세로로 계산한
+                        # 두 형식의 길이와 모두 다르면 경계를 신뢰할 수 없어 스트림을 다시 연다.
                         planar = size == planar_payload_size(width, height)
                         if (not width or not height or width * height > MAX_PIXELS or not math.isfinite(pts)
                                 or (not planar and size != width * height * 3)):
@@ -544,6 +562,8 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None, reserv
                         stats["received_bytes"] += size
                         stats["planar_frames"] += int(planar)
                         replaced, overflow_pts, preserved_oldest = latest.append(item, protection)
+                        # 세대 교체로 비운 장수와 대기열 용량 때문에 버린 장수를 나눠 센다.
+                        # overflow_kept_oldest는 폐기할 때 맨 앞 표본을 살린 경우라 누락 수에 다시 더하지 않는다.
                         stats["replaced_connection"] += replaced
                         stats["overflow_dropped"] += overflow_pts is not None
                         stats["overflow_kept_oldest"] += preserved_oldest
@@ -587,6 +607,8 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None, reserv
                         break
                     if age <= wait_slots * max_wait:
                         break
+                    # 시간을 넘긴 표본도 다음 장과 한 슬롯 정도 차이라면 연속 동작을 복원할 수 있다.
+                    # 아래에서는 영상 시각 차이로 연속성을 보고, 수신 뒤 경과 시간으로 보관 한도를 검사한다.
                     next_pts, next_received, next_generation = following[1:]
                     if (same_connection and next_generation == current
                             and 0 < next_pts - pts <= 1500 * max_wait
@@ -603,6 +625,7 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None, reserv
                             break
                     try:
                         frame, pts, received, current = latest.pop()
+                        # 더 최근 표본을 실제로 꺼낸 경우에만 방금 대체한 한 장을 시간 초과로 기록한다.
                         stats["stale_dropped"] += 1
                     except Empty:
                         break
@@ -639,6 +662,8 @@ def webcam_frames(camera_id):
     while not STOP.is_set() and time.monotonic() - last_frame < 25:
         try:
             with path.open("rb") as image:
+                # 브라우저가 사진을 교체하는 도중에도 지금 연 파일과 그 수정 시각이 일치해야 한다.
+                # 이전에 읽은 사진이나 지난 연결이 남긴 오래된 사진은 새 관측으로 세지 않는다.
                 stat = os.fstat(image.fileno())
                 if stat.st_mtime_ns != last_stamp and time.time() - stat.st_mtime < 10:
                     last_stamp = stat.st_mtime_ns
@@ -665,6 +690,8 @@ def snapshot_preview(frame):
 def publish_snapshot(api, path, lease, run_id, frame, tracks, keypoints, predictions,
                      objects, suspects, frame_count, pts, fps, scene, file_source, diagnostics,
                      article_suspects=(), deferred_smoking=(), source_shape=None):
+    # RTSP는 전송 전에 이미지를 줄여도 검출 좌표는 원본 픽셀 단위로 남아 있다.
+    # 원본 크기로 나누어 두면 관제 화면이 타일 크기에 맞게 좌표를 다시 그릴 수 있다.
     height, width = source_shape if source_shape is not None else frame.shape[:2]
 
     def box(item):
@@ -681,6 +708,8 @@ def publish_snapshot(api, path, lease, run_id, frame, tracks, keypoints, predict
             label, score = None, None
         if tid in deferred_smoking:
             label, score = None, None
+        # 규칙으로 표시한 도난은 모델 점수를 비워 둔다. 원래 예측은 model_result에
+        # 그대로 남겨 관제 화면의 최종 표시와 모델 단독 결과를 비교할 수 있다.
         if tid in article_suspects or (tid in suspects and not label):
             label, score = 6, None
         points = keypoints.get(tid)
@@ -695,6 +724,8 @@ def publish_snapshot(api, path, lease, run_id, frame, tracks, keypoints, predict
             "smoking_deferred": tid in deferred_smoking,
             "points": [[float(x) / width, float(y) / height, float(conf)] for x, y, conf in points],
         })
+    # time_ms는 영상에서 동작이 일어난 위치이고 updated_at_ms는 상태를 만든 시각이다.
+    # 전자는 파일 재생과 관절을 맞출 때, 후자는 화면 갱신 지연을 판단할 때 쓴다.
     snapshot = {
         "run_id": run_id, "frame_count": frame_count, "time_ms": round(pts),
         "fps": round(fps, 1), "people": people, "scene": scene,
@@ -1032,6 +1063,8 @@ def analyze(api, camera_id, threshold, job=None):
                             # 기본 검출에서 놓친 상품이 있으면 직전 실측 상자와 손목 이동으로 근처를 다시 확인한다.
                             estimates = article_tracker.wrist_estimates(observed_tracks, seconds, frame.shape)
                             recovered_items = article_detector.recover_near_wrist(frame, estimates, items + pocket_items)
+                        # 손목의 직전 위치로 다시 찾은 상자는 주머니 경로에만 보탠다. 가방 경로는
+                        # 두 보기의 직접 검출을 받아 자체 이동 이력으로 가림을 판단한다.
                         detections, views = merge_article_views(items, pocket_items + recovered_items)
                         article = article_tracker.update(observed_tracks, detections, seconds, frame=frame, views=views)
                         if bag_transfer:
@@ -1061,6 +1094,8 @@ def analyze(api, camera_id, threshold, job=None):
                                 "accepted_suspects": sorted(article_suspects)[:32],
                             }
                             if pocket_motion:
+                                # 직전에도 같은 사람의 모델 도난 후보가 있었을 때만 반복 동작을 찾는다.
+                                # 계속 표시 중인 예측 하나가 여러 경보를 만들지 않게 새 주머니 동작을 추가로 요구한다.
                                 eligible = {tid for tid, (label, score) in predictions.items()
                                             if label == 6 and score >= max(threshold, settings["event_threshold"])
                                             and (tid, "theft_suspected", "model") in episodes.previous}
@@ -1091,6 +1126,8 @@ def analyze(api, camera_id, threshold, job=None):
                         "rule_code": "stand_pos", "rule_version": RULE_VERSION,
                         "evidence": {"reason": "pos_timeout" if tid in present else "track_lost"},
                     }
+                # 두 도난 규칙이 같은 사람을 지목하면 같은 후보 키를 사용한다. 나중에 넣는
+                # 상품 경로의 근거가 남고, 가방과 주머니가 겹치면 가방으로 사유를 기록한다.
                 for tid in article_suspects:
                     reason = "article_disappeared_inside_bag" if tid in bag_suspects else "article_disappeared_near_hip"
                     candidates[(tid, "theft_suspected", "rule")] = {
@@ -1100,6 +1137,8 @@ def analyze(api, camera_id, threshold, job=None):
                 bag_episodes = bag_transfer.active if bag_transfer else None
                 new_events = episodes.started(candidates, pts, bag_episodes, stand_episodes=rule.theft_episodes,
                                               repeated_pockets=repeated_pockets)
+                # 한 프레임에서 여러 사건이 시작돼도 사진은 한 번만 인코딩한다. 사건별로 발급된
+                # ID를 모아 같은 시각의 클립과 연결한다.
                 jpeg = encode_event_image(frame) if new_events else None
                 photo = {"image_jpeg": jpeg} if jpeg is not None else {}
                 event_ids = []
@@ -1122,6 +1161,8 @@ def analyze(api, camera_id, threshold, job=None):
                 source_shape = frame.shape[:2]
                 if rtsp_source:
                     frame = snapshot_preview(frame)
+                # 파일의 타임라인은 실제 분석 간격에 맞춘다. 실시간 화면은 게시 간격을 별도로
+                # 제한하므로 스냅샷 수와 추론 횟수는 다를 수 있다.
                 publish_due = (frame_count - 1) % settings["detection_interval"] == 0 if file_source else now - last_snapshot >= 0.10
                 if publish_due:
                     snapshot = (path, lease, run["id"], frame, tracks, keypoints, predictions, objects,
@@ -1141,6 +1182,8 @@ def analyze(api, camera_id, threshold, job=None):
         if frame_count == 0:
             raise SourceError("해석 가능한 영상 프레임이 없습니다.")
         if publisher:
+            # 진행 중인 미리보기 전송이 완료 상태를 덮어쓰지 않도록 게시자에 중지를 요청하고
+            # 종료를 기다린다. 마지막 상태는 대기열을 거치지 않고 직접 보낸다.
             publisher.close()
             publisher = None
         publish_snapshot(api, path, lease, run["id"], frame, tracks, keypoints,
@@ -1159,6 +1202,8 @@ def analyze(api, camera_id, threshold, job=None):
         status = "stopped"
         raise
     finally:
+        # 미리보기 게시를 중단하고 남은 사건 클립을 처리한 뒤 종료를 보고한다.
+        # 먼저 실행을 끝내면 클립 등록이 서버의 실행 상태 검사에서 거절될 수 있다.
         pose_models.close()
         if publisher:
             publisher.close()
@@ -1180,6 +1225,8 @@ def run_job(args, token, job):
         analyze(api, job["camera_id"], job["threshold"], job)
     except Exception as error:
         try:
+            # 실행 생성 전에 실패한 경우에도 선점한 작업이 남지 않게 한다. 서버는 이미
+            # run_id가 연결된 작업이면 이 요청을 무시하고 실행의 종료 결과를 유지한다.
             api.request("POST", f"/jobs/{job['id']}/fail", {"claim_token": job["claim_token"]})
         except (WorkerError, requests.RequestException):
             pass

@@ -67,6 +67,27 @@ python -m unittest -v backend.tests.test_theft_confirmation.TheftConfirmationTes
 
 여기서 모델 점수가 비어 있는 `rule` 경보는 `rule_code`와 `evidence`를 확인한다. 모델의 신뢰도와 상품 이동에 관한 규칙은 서로 다른 근거다.
 
+### 손에 연결된 상품이 경보로 이어지지 않는 경우
+
+아래 두 테스트는 손목 좌표와 상품 상자를 직접 지정한다. 실제 cam03 영상을 재생하지 않고도 한 번의 손목 연결과 가방 재확인이 판정에 어떤 영향을 주는지 확인할 수 있다.
+
+```bash
+python -m unittest -v backend.tests.test_analysis_regression.AnalysisRegressionTests.test_article_trace_distinguishes_detection_link_and_concealment
+python -m unittest -v backend.tests.test_bag_transfer.BagTransferTests.test_open_bag_visible_at_disappearance_requires_a_second_bag_observation
+```
+
+[첫 번째 테스트](../backend/tests/test_analysis_regression.py)에서 손목과 골반은 모두 (40, 60)에 고정한다. [`ArticleTracker.update`](../core/article_tracking.py)의 `trace`가 아래 순서로 바뀌는 이유를 따라가 보자.
+
+| 영상 시각 | 입력 | 기록과 해석 |
+| --- | --- | --- |
+| 0초 | 상품 중심 (90, 90) | `detections=1`이지만 손목에서 멀어 `linked=0`이다. `rejections.distance`가 1이 된다. |
+| 1/3초 | 상품 중심 (40, 60) | `linked=1`이고 새 궤적의 `hits=1`이다. 아직 상품이 이동한 기록은 없다. |
+| 2/3초 | 상품 상자 없음 | `carry_conditions=false`로 `concealment_rejected`가 남는다. 한 번 보인 뒤 사라진 상품에는 운반 근거가 부족하다. |
+
+[두 번째 테스트](../backend/tests/test_bag_transfer.py)는 상품이 이동한 뒤 사라지는 순간 처음 열린 가방이 보이는 경우다. [`BagTransferTracker.update`](../core/bag_transfer.py)에서 `rim_disappearance`를 찾는다. 같은 시각에 가방 상자가 두 개 있어도 한 번의 관측이다. 다음 슬롯에 같은 가방의 검출 점수가 0.80이면 이 테스트는 ID 1을 반환하고, 0.25이면 후보가 비어 있다. 이 점수는 가방 검출에 쓰며 행동 모델 경보의 90% 기준은 그대로 유지된다.
+
+실제 기록을 볼 때는 같은 실행에서 `track_id`와 손목 번호를 맞춰 본다. [워커](../backend/worker.py)의 `article_trace`에서 `trajectory.hands`의 결과가 `confirmed`라면 `raw_suspects`와 `accepted_suspects`를 차례로 확인한다. 두 목록에 모두 남은 ID는 `EventEpisodes.started`에서 직전 경보와 같은 동작으로 묶였는지 확인한다.
+
 ## 실습 5. DB와 캐시의 역할 확인하기
 
 임시 스키마를 생성할 수 있는 별도 개발 DB의 접속 문자열을 `CCTV_TEST_DATABASE_URL`에 넣어야 다음 통합 테스트가 실행된다. 이 값이 없으면 `skipped`로 표시된다. Redis 장애와 카카오 전송은 테스트 대역으로 재현한다.

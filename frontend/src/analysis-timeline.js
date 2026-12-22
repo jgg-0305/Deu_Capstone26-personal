@@ -6,6 +6,8 @@
 export function frameAt(frames, time) {
   let low = 0;
   let high = frames.length;
+  // time과의 비교에 1ms 여유를 둬 초 단위 재생 시각을 변환할 때의 반올림을 흡수한다.
+  // 탐색이 끝나면 low는 허용 시각보다 늦은 첫 위치이고, 그 직전이 표시 후보다.
   while (low < high) {
     const mid = (low + high) >>> 1;
     if (frames[mid].time_ms <= time + 1) low = mid + 1;

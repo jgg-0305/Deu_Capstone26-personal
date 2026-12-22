@@ -46,6 +46,8 @@ class MetalSubmissionQueue:
                 try:
                     self.ready.wait_for(lambda: self.owner is None and self._next() is ticket)
                 except BaseException:
+                    # 기다리던 요청이 취소되면 대기표도 제거한다. 맨 앞에 주인 없는 표가 남으면
+                    # 이후 요청이 제출 차례를 얻을 수 없으므로 다음 대기자도 깨운다.
                     line.remove(ticket)
                     self.ready.notify_all()
                     raise
@@ -114,6 +116,8 @@ def predict_yolo(model, images, *, device, **options):
         array_source = isinstance(images, np.ndarray) or (
             isinstance(images, list) and all(isinstance(item, np.ndarray) for item in images)
         )
+        # 예열이 끝난 배열 입력은 내부 metal_forward가 제출 순서를 관리한다.
+        # 바깥에서 한 번 더 차례를 잡으면 CPU 전처리와 후처리까지 다른 채널이 기다리게 된다.
         if getattr(predictor, "_cctv_metal_forward", False) and predictor.done_warmup and array_source:
             return model.predict(images, device=device, **options)
         # 첫 초기화와 워밍업에는 Ultralytics가 별도로 GPU를 사용한다.
@@ -161,6 +165,8 @@ def metal_forward(inference, tensor, device, *args, **kwargs):
                 return output.cpu()
             ready = torch.mps.Event()
             result = output.to("cpu", non_blocking=True)
+            # 복사 요청 뒤에 완료 지점을 기록한다. 아래 synchronize가 끝난 뒤에야
+            # CPU가 result의 값을 읽을 수 있어 다른 채널의 제출과 결과 사용을 분리할 수 있다.
             ready.record()
             # 대기 중에는 YOLO의 중간 특징 맵을 보관하지 않는다.
             del raw, output

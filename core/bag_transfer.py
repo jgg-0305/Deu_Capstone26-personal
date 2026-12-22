@@ -221,6 +221,8 @@ class BagTransferTracker:
         if item is not None:
             hand = points[item.wrist]
             previous = np.asarray(item.position)
+            # 이전 색 영역의 중심을 같은 손의 이동량만큼 옮긴다. hue가 없으면 색상 대신
+            # 밝은 영역의 면적을 비교해 작은 반사점의 위치를 다시 찾는다.
             expected = previous + hand[:2] - item.hand
             if hand[2] >= .85 and distance(expected, previous) <= .27 * scale:
                 if item.hue is None:
@@ -242,6 +244,8 @@ class BagTransferTracker:
                     item.observations += 1
                     item.moving = item.observations >= 4 and distance(item.origin, item.position) >= .20 * scale
                     return None
+                # 충분히 이동한 뒤 영역을 잃었을 때만 예상 위치를 반환한다. 호출부가 이 위치와
+                # 가방 입구를 대조하므로 색이 사라진 프레임만으로 경보가 발생하지 않는다.
                 minimum = 4 if item.hue is None else 3
                 if item.observations >= minimum and distance(item.origin, item.position) >= .20 * scale:
                     return expected
@@ -280,6 +284,8 @@ class BagTransferTracker:
         return None
 
     def update(self, people, detections, now, frame, detector):
+        # 한 슬롯에 여러 프레임이 들어와도 가림을 한 번만 센다. 반복 재생으로 시간이
+        # 뒤로 가면 이전 회차의 상품과 가방이 새 회차의 동작에 연결되지 않게 비운다.
         slot = int(now * 3 + 1e-6)
         if self.slot is not None and slot < self.slot:
             self.reset()
@@ -345,6 +351,8 @@ class BagTransferTracker:
                     if (visual > .52 and not recent_match) or (score < .28 and recent > .44 and not weak_continuation):
                         continue
                     wrist_bridge = False
+                    # 오래 끊길수록 이동 거리 허용 범위가 넓어진다. 이때는 손목으로 예측한 위치와
+                    # 상자 면적까지 맞아야 주변의 다른 상품으로 갈아타는 것을 막을 수 있다.
                     if gap > 2:
                         old_area = (item.box[2] - item.box[0]) * (item.box[3] - item.box[1])
                         area = (box[2] - box[0]) * (box[3] - box[1])
@@ -359,9 +367,12 @@ class BagTransferTracker:
                         best = (cost, box, wrist_bridge, appearance, projected_match)
                 if best is not None:
                     item.box, item.slot = best[1], slot
+                    # 같은 상품을 다시 찾았으므로 앞서 기록한 가림과 다음 미검출을 합쳐서 세지 않는다.
                     item.rim_disappearance = None
                     item.rim_coverage = None
                     item.last_appearance = best[3]
+                    # 한 번이라도 완화된 조건으로 연결한 이력을 보존한다. 이후 검출이 뚜렷해져도
+                    # 이 경로만으로 가방 진입 위치를 등록하지 않도록 아래에서 다시 검사한다.
                     item.projected_path |= best[4]
                     item.observations += 1
                     item.wrist_bridge |= best[2]
@@ -415,6 +426,8 @@ class BagTransferTracker:
                 if tid in matches and score >= .32:
                     item.bag_seen_during_carry = True
                 ix, iy = center(item.box)
+                # 상품 중심의 높이를 가방 높이로 정규화한다. 위쪽 경계는 0, 아래쪽은 1이며
+                # 음수이면 아직 입구 위에 있다. 가방 크기가 바뀌어도 같은 기준으로 비교한다.
                 depth = (iy - y1) / (y2 - y1)
                 outside = not (x1 - .04 * scale <= item.origin[0] <= x2 + .04 * scale
                                and y1 <= item.origin[1] <= y2)
@@ -440,6 +453,8 @@ class BagTransferTracker:
                 inside_transfer = small_moving_item and (0 <= depth <= .66 or near_rim)
                 if tid in matches and inside_transfer and not item.projected_path:
                     item.entered_bag = bag
+                # 처음 가방이 보인 시점과 상품이 사라진 시점이 같으면 진입 과정을 보지 못했다.
+                # 후속 슬롯에도 상품이 없고 같은 위치의 가방을 다시 검출해야 이 경로로 확정한다.
                 pending = item.rim_disappearance
                 if (tid not in matches and pending is not None and slot > pending.slot and score >= .55
                         and intersection_over_union(bag, pending.bag) >= .25):
@@ -501,6 +516,8 @@ class BagTransferTracker:
                     checked.append({"track_id": tid, "confirmed": confirmed,
                                     "appearance_change": appearance_change})
                     break
+        # 상품 상자로 이미 판정한 사람은 건너뛴다. 색 영역 추적과 상자 추적이 같은
+        # 가림을 각각 독립된 사건으로 처리하지 않도록 두 경로가 checked_until을 공유한다.
         for tid, (person, scale, projected) in colored_missing.items():
             if tid in self.checked_until:
                 continue
@@ -523,6 +540,8 @@ class BagTransferTracker:
                     continue
                 if item.hidden is not None:
                     previous_bag, disappearance_slot = item.hidden
+                    # 반사점은 조명 변화에도 쉽게 사라져 바로 다음 슬롯의 확인이 필요하다.
+                    # 색상을 추적한 경우에는 이력이 살아 있는 동안 이후 슬롯에서 재확인할 수 있다.
                     consecutive = slot == disappearance_slot + 1 if item.hue is None else slot > disappearance_slot
                     if consecutive and intersection_over_union(bag, previous_bag) >= .50:
                         self.checked_until[tid] = self.active[tid] = now + 2.
