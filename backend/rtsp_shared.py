@@ -97,6 +97,8 @@ class AnalysisCadence:
         slot = floor((pts - self.origin + .5) * ANALYSIS_FPS / 1000)
         if slot <= self.slot:
             return False
+        # 예를 들어 15 fps 영상을 3 fps로 분석하면 보통 다섯 장마다 한 장을 고른다.
+        # 시각이 여러 칸 뛰어도 같은 프레임을 복제해서 빈 칸을 채우지 않는다.
         self.slot = slot
         return True
 
@@ -192,6 +194,8 @@ class Source:
             if packet.pts is not None and packet.time_base is not None:
                 timestamp = float(packet.pts * packet.time_base) * 1000
                 if offset is None:
+                    # 카메라가 부여한 첫 표시 시각은 0이 아닐 수 있다. 녹화 패킷과
+                    # 디코딩된 분석 프레임이 같은 사건 시각을 가리키도록 기준을 맞춘다.
                     offset = (monotonic() - self.started) * 1000 - timestamp
                 if packet.dts is not None and packet.size and stream.codec_context.name == "h264":
                     entry = Encoded(bytes(packet), packet.pts, packet.dts, packet.duration or 0,
@@ -199,6 +203,8 @@ class Source:
                     with self.condition:
                         self.packets.append(entry)
                         self.packet_bytes += len(entry.data)
+                        # 카메라별 비트레이트가 달라 시간만 제한하면 메모리 사용량이
+                        # 크게 달라진다. 시간 또는 용량 중 먼저 넘은 쪽을 기준으로 비운다.
                         while self.packets and (self.packet_bytes > PACKET_BUDGET or
                                 entry.position - self.packets[0].position > PACKET_WINDOW_MS):
                             self.packet_bytes -= len(self.packets.popleft().data)
@@ -300,6 +306,8 @@ class Sources:
         with item.condition:
             item.viewers -= 1
             if not item.viewers:
+                # 화면 전환 직후 분석기가 같은 URL을 다시 요청할 수 있다.
+                # 유휴 기한 전 acquire가 들어오면 연결을 유지해 새 세대 전환을 피한다.
                 item.idle_at = monotonic() + IDLE_SECONDS
 
     def recording(self, url, event_ms, end_ms):

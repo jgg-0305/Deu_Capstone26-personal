@@ -275,6 +275,8 @@ class ArticleTracker:
             self.reset()
         if self.slot == slot:
             return dict(self.active)
+        # 손을 뻗은 직후의 검출과 광학 흐름은 인접한 두 슬롯에서만 비교한다.
+        # 중간 표본이 빠졌을 때는 손목 위치를 다시 계산하고 아래 재관측 조건을 적용한다.
         consecutive = self.slot is not None and slot == self.slot+1
         prior_reaches = self.extended_wrists if consecutive else ()
         self.extended_wrists = set()
@@ -955,6 +957,8 @@ def applicable_article_evidence(predictions, candidates, tracks, *, bag_suspects
         if tid not in candidates:
             continue
         label, score = predictions.get(tid, (0, 0))
+        # 0은 정상, 4는 흡연, 6은 도난이다. 이미 도난 모델이 반응한 사람은
+        # 가방 근거가 함께 있을 때만 규칙 후보로 남겨 판정 출처가 중복되지 않게 한다.
         if label not in (0, 4) and (label != 6 or tid not in bag_suspects):
             continue
         # 은닉 경보는 잠시 유지된다. 이때 새롭게 관측된 손과 얼굴의 근접 동작은

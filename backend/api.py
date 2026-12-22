@@ -643,6 +643,8 @@ def logout(user: User, db: Db):
 
 def enqueue(db, camera_id, settings):
     default = analysis_defaults(db)
+    # 요청에 명시한 설정만 현재 장비의 기본값 위에 덮는다. 생략한 필드까지
+    # 입력 모델의 기본값으로 채우면 장비에서 선택한 포즈 모델과 신뢰도가 바뀐다.
     values = default.model_dump() | settings.model_dump(exclude_unset=True)
     values["behavior_model"] = normalize_behavior_model(values["behavior_model"])
     settings = AnalysisInput(**values)
@@ -987,6 +989,8 @@ def camera_video(camera_id: UUID, user: User, db: Db):
 def snapshots(request: Request, user: User, db: Db,
               camera_id: Annotated[list[UUID], Query(min_length=1, max_length=100)],
               image_id: Annotated[list[UUID] | None, Query(max_length=100)] = None):
+    # image_id는 응답에 이미지를 넣을지 정하는 옵션이다. 파일과 캐시 조회의
+    # 대상은 아래에서 소유권과 웹캠 세션을 확인한 카메라로 한정한다.
     rows = db.execute("""
         SELECT c.id AS camera_id, r.id AS run_id
         FROM cameras c
@@ -1434,6 +1438,8 @@ def worker_heartbeat(authorized: Worker, db: Db):
 @app.post("/internal/v1/jobs/claim")
 def claim_job(authorized: Worker, db: Db, kind: Literal["file", "live"] = "file"):
     expire_jobs(db)
+    # 후보 선택과 선점을 한 문장으로 묶는다. 다른 워커가 잠근 요청은 건너뛰어
+    # 다음 카메라를 시작할 수 있다. 선점 토큰의 역할은 실행을 만들 때까지다.
     return db.execute("""
         WITH candidate AS (
             SELECT j.id FROM analysis_jobs j JOIN cameras c ON c.id = j.camera_id
@@ -1631,7 +1637,10 @@ def finish(run_id: UUID, data: RunFinish, authorized: Worker, db: Db):
 
 @app.post("/internal/v1/runs/{run_id}/events")
 def ingest(run_id: UUID, data: EventInput, authorized: Worker, db: Db, response: Response):
+    # 같은 실행을 잠근 뒤 재전송부터 검사한다. 이미 저장한 사건은 응답 유실 후
+    # 임대가 만료되어도 ID를 돌려줄 수 있다. 새 사건만 현재 실행의 유효성을 요구한다.
     run = lock_run(db, run_id, data.lease_token, active=False)
+    # 인증 정보와 선택적인 JPEG는 사건의 동일성 비교에서 제외한다.
     payload = data.model_dump(mode="json", exclude={"lease_token", "image_jpeg"})
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     existing = db.execute("""
@@ -1663,6 +1672,8 @@ def ingest(run_id: UUID, data: EventInput, authorized: Worker, db: Db, response:
               Jsonb(payload["evidence"] or {}))).fetchone()
     except ForeignKeyViolation:
         raise HTTPException(422, "The scoring model is not registered on this run") from None
+    # 사건과 발송 요청은 같은 트랜잭션에서 저장한다. 외부 전송은 커밋 후
+    # 알림 워커가 맡아 카카오 응답 시간이 영상 분석 요청에 더해지지 않게 한다.
     notify_source = run["source_type"] in {"rtsp", "webcam"} or os.getenv("CCTV_KAKAO_INCLUDE_FILES") == "1"
     if notify_source and (data.detection_method != "model" or
                           data.model_score >= run["config_snapshot"].get("alert_threshold", 0.9)):

@@ -1,5 +1,7 @@
 # CCTV 웹 백엔드 실행 가이드
 
+일반 개발 환경에서는 [통합 실행과 첫 로그인](../README.md#설치와-실행)을 먼저 참고한다. 이 문서의 첫 두 절은 API와 분석 워커를 각각 실행하는 방법이다. Redis 자동 연결과 4채널 실행은 [기술 기본 가이드](../docs/technical-guide.md), 작업 선점과 사건 저장은 [시퀀스 다이어그램](../docs/design/sequence-diagram.md)에서 확인한다.
+
 Python 3.12 이상, PostgreSQL 16 이상, Node.js 22.12 이상을 준비한다. 명령은 저장소 루트에서 실행한다. PostgreSQL에 개발용 사용자와 빈 데이터베이스 `cctv`를 만들고 예제의 `USER:PASSWORD`를 실제 연결 값으로 바꾼다. 특수 문자가 있는 비밀번호는 URL 인코딩한다. `admin / admin`은 웹 로그인용 테스트 계정이며 PostgreSQL 연결에는 별도의 DB 계정을 사용한다. 서버를 열기 전에 같은 터미널에서 마이그레이션과 관리자 생성 명령이 성공했는지 확인한다.
 
 ## Windows PowerShell

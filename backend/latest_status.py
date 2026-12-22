@@ -27,6 +27,8 @@ logger = logging.getLogger("uvicorn.error")
 def summary(snapshot):
     if snapshot is None:
         return None
+    # 허용 목록을 기준으로 새 객체를 만든다. 추후 스냅샷에 진단 항목을 추가해도
+    # 모든 카메라의 Redis 값과 관제 응답 크기가 함께 커지지 않게 한다.
     result = {name: snapshot[name] for name in STATUS_FIELDS if name in snapshot}
     result["people"] = [
         {name: person[name] for name in ("observed", "label", "score") if name in person}
@@ -82,6 +84,8 @@ class LatestStatusCache:
         version = snapshot_version(camera_id)
         if version is None:
             return read_snapshot(camera_id, run_id)
+        # 같은 카메라를 다시 실행하면 파일 경로는 같아도 run_id가 달라진다.
+        # 같은 실행에서도 파일이 매번 교체되므로 두 값이 모두 맞을 때만 재사용한다.
         with self._preview_lock:
             entry = self._previews.get(camera_id)
             if entry and entry[:2] == (run_id, version):
@@ -117,6 +121,8 @@ class LatestStatusCache:
                         if version == versions[camera_id] and cached["run_id"] == str(pending[camera_id]):
                             found[camera_id] = cached
             except (RedisError, ValueError, TypeError, KeyError):
+                # 이번 요청에서 아직 못 찾은 채널은 아래 파일 경로에서 채운다.
+                # 이후 요청은 retry_at까지 Redis를 건너뛰므로 장애 중에도 화면이 갱신된다.
                 failed = True
                 self.retry_at = monotonic() + 5
 

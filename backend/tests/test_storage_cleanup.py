@@ -87,6 +87,8 @@ class StorageCleanupTests(unittest.TestCase):
         return user, token
 
     def test_preview_reuses_only_current_file_and_run(self):
+        # 동일한 파일의 반복 조회, 실행 교체, 파일 교체, 삭제를 차례로 재현한다.
+        # 파일을 다시 읽는 횟수와 함께 이미지 요청이 Redis 요약을 거치지 않는지도 검사한다.
         source = self.source()
         camera, run = source["camera"], source["run"]
         path = self.folder / f"{camera}.analysis.json"

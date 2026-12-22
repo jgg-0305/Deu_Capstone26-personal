@@ -119,6 +119,8 @@ export function useSnapshots(sources, api, focusedId) {
         if (controller.signal.aborted) return;
         const next = Object.fromEntries(entries.map(([id]) => [id, rows[id] ?? null]));
         setSnapshots((previous) => first ? next : { ...previous, ...next });
+        // 응답이 끝난 뒤 다음 타이머를 예약한다. 느린 요청 위로 새 요청이 겹치지
+        // 않으므로 실제 갱신 간격에는 서버 응답 시간과 아래 대기 시간이 모두 포함된다.
         // 종료된 채널은 첫 요청에서 읽은 상태를 유지하고, 이후에는 실행 중인 채널만 다시 읽는다.
         if (active.length) timer = setTimeout(() => poll(active, false), 100);
       } catch {

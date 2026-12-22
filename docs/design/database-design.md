@@ -1,5 +1,7 @@
 # 서버 배포용 데이터베이스 설계
 
+> 이 문서는 웹 전환 초기 설계 기록이다. 현재 웹 서버의 20개 테이블과 외래 키는 [마이그레이션 기준 ER 다이어그램](er-diagram.md), 실행과 저장 순서는 [시퀀스 다이어그램](sequence-diagram.md)에서 확인한다.
+
 기준: 2026-11-13 / 개인 저장소 `c7a7341`  
 목표 DB: **PostgreSQL**  
 상태: 논리·물리 설계 초안. [portfolio-schema.sql](portfolio-schema.sql)은 아직 실행하거나 앱에 적용하지 않았다.

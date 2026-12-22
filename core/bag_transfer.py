@@ -316,6 +316,8 @@ class BagTransferTracker:
                 last = center(item.box)
                 gap = slot - item.slot
                 wrist = points[item.wrist]
+                # 직전 상품 중심에 같은 손목의 이동량을 더해 다음 검색 위치를 잡는다.
+                # 이 예상점 자체는 새 상품 검출 횟수에 포함하지 않는다.
                 expected = (last[0] + wrist[0] - item.wrist_position[0],
                             last[1] + wrist[1] - item.wrist_position[1])
                 for box, score, appearance in detections:

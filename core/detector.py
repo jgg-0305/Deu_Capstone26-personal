@@ -26,6 +26,8 @@ class MetalSubmissionQueue:
         self.last_pose = False
 
     def _next(self):
+        # 두 종류가 모두 밀렸을 때에만 직전 제출 종류가 우선순위에 영향을 준다.
+        # 포즈가 계속 들어와도 손에 든 상품을 확인할 기회를 남겨 둔다.
         if self.poses and (not self.others or not self.last_pose):
             return self.poses[0]
         return self.others[0] if self.others else None

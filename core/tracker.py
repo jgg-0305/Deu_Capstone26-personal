@@ -84,6 +84,8 @@ class LiveTracker(Tracker):
 
     def _match(self, detections):
         matches, unmatched, remaining = super()._match(detections)
+        # 먼저 DeepSORT 결과를 구한 뒤, 최근에 본 한 사람을 놓친 상황만 보완한다.
+        # 검출이 여럿이면 예전 ID를 다른 사람에게 넘길 위험이 있어 기본 결과를 유지한다.
         if not 0. < self.source_interval <= 2.35 or len(detections) != 1:
             return matches, unmatched, remaining
         recent = [i for i, track in enumerate(self.tracks) if track.time_since_update <= 2]

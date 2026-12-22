@@ -108,6 +108,9 @@ class EventEpisodes:
         self.reported_stand.clear()
 
     def started(self, candidates, source_ms, bag_episodes=None, *, stand_episodes=None, repeated_pockets=()):
+        # 후보 키에는 판정 방식까지 들어가므로 같은 사람이 규칙에서 모델로 넘어가면
+        # 키가 바뀐다. 직전 키 외에 사람별 영상 시각도 비교해 한 동작의 중복 발행을 막는다.
+        # API의 producer_event_key는 이 단계가 끝난 뒤 같은 요청이 재전송될 때 쓰인다.
         bag_episodes = bag_episodes or {}
         self.reported_bag = {tid: episode for tid, episode in self.reported_bag.items()
                              if bag_episodes.get(tid) == episode}
@@ -432,6 +435,8 @@ class RtspFrameBacklog:
         with self.ready:
             self.reservation = None
             if slots and last_pts is not None:
+                # interval은 초, RTSP 헤더의 pts는 밀리초다. 반 슬롯의 여유는
+                # 카메라 프레임 시각이 분석 경계와 조금 어긋날 때 마지막 표본을 포함한다.
                 end = last_pts + (min(slots, self.maxsize) + .5) * self.interval * 1000
                 self.reservation = (generation, end)
 
@@ -440,6 +445,8 @@ class RtspFrameBacklog:
         return window is not None and window[0] == generation and pts <= window[1]
 
     def append(self, item, protection=None):
+        # 반환값은 연결 교체로 비운 장수, 용량 초과로 버린 표본의 시각,
+        # 가장 오래된 표본의 보존 여부다. 새로 도착한 표본도 폐기 대상이 될 수 있다.
         _, _, _, generation = item
         overflow_pts = None
         preserved_oldest = False
@@ -566,6 +573,8 @@ def rtsp_frames(api, path, lease, *, keep_pending=None, frame_stats=None, reserv
                 latest.reserve(generation, last_pts, reserve_slots())
             try:
                 frame, pts, received, current = latest.pop(timeout=1)
+                # 뒤에 더 최근 표본이 있을 때만 교체한다. 마지막 한 장까지 폐기하면
+                # 송출이 잠시 멈춘 동안 판단에 쓸 수 있는 관측도 함께 사라진다.
                 while (following := latest.peek()) is not None:
                     same_connection = current == generation
                     transfer_pending = same_connection and keep_pending is not None and keep_pending(pts / 1000)
@@ -710,6 +719,8 @@ class LiveSnapshotPublisher:
         self.thread.start()
 
     def submit(self, send):
+        # 이 큐에는 관제 화면을 갱신할 콜백만 넣는다. 사건 등록은 analyze에서
+        # 직접 처리하므로 화면이 밀려 이전 콜백을 빼더라도 사건 저장 요청은 남는다.
         try:
             self.pending.get_nowait()
         except Empty:
@@ -923,6 +934,8 @@ def analyze(api, camera_id, threshold, job=None):
                     or (behavior is not None and behavior.waiting_for_theft_confirmation(seconds)))
 
         def transfer_slots():
+            # 다음 한 프레임으로 상품·관절·가방 검사를 함께 진행할 수 있다.
+            # 각 검사에서 필요한 길이 중 최댓값만큼 같은 시간대를 보호한다.
             return max(article_tracker.pocket_recheck_slots(),
                        _reacquire_slots(tracks),
                        behavior.theft_recheck_slots() if behavior is not None else 0,
@@ -942,6 +955,9 @@ def analyze(api, camera_id, threshold, job=None):
                     last_heartbeat = now
                 if frame is None:
                     if pts is not None:
+                        # 새 연결에서 처음 받은 표본 직전에만 이 경로를 지난다.
+                        # 가중치는 재사용해도 이전 사람 ID와 상품 궤적은 이어갈 수 없다.
+                        # pts가 없는 일시적인 수신 지연에서는 아래 초기화를 건너뛴다.
                         if recorder:
                             recorder.reset()
                         tracker = HumanTracker(embedder=tracker.tracker.embedder, **tracker_options)
@@ -1021,6 +1037,9 @@ def analyze(api, camera_id, threshold, job=None):
                         if bag_transfer:
                             bag_suspects = bag_transfer.update(observed_tracks, items + pocket_items,
                                                                seconds, frame, bag_detector)
+                        # 손목과 연결된 상품 중 이동·가림 검사를 통과한 ID가 raw_suspects다.
+                        # 흡연 등 다른 행동 근거와 비교한 뒤 남은 ID를 accepted_suspects에
+                        # 기록한다. 두 목록을 비교하면 어느 단계에서 후보가 빠졌는지 알 수 있다.
                         rule_candidates = behavior.rule_candidates(predictions, ARTICLE_ARBITRATION_THRESHOLD)
                         article_suspects = applicable_article_evidence(
                             rule_candidates, set(article) | bag_suspects, observed_tracks,
@@ -1054,6 +1073,8 @@ def analyze(api, camera_id, threshold, job=None):
                         deferred_smoking.update(tid for tid, (label, _) in predictions.items()
                                                 if label == 4 and tid not in supported_smoking)
                 present = {track["track_id"] for track in tracks if track.get("observed", True)}
+                # 모델 경보에는 행동과 사건 기준 중 높은 값을 적용한다. 아래 규칙 경보는
+                # 이동 경로 등 별도 근거를 갖기 때문에 점수를 만들어 저장하지 않는다.
                 candidates = {
                     (tid, label_en(label).lower().replace("theft", "theft_suspected"), "model"): {
                         "model_score": score, "score_model_role": "behavior",
@@ -1184,6 +1205,8 @@ def report_presence(url, token):
 
 
 def serve(api, args, token):
+    # 웹캠과 RTSP가 실시간 슬롯을 공유한다. 파일 분석은 별도 한 자리를 두므로
+    # 네 실시간 슬롯이 모두 사용 중이어도 업로드 영상 한 건을 처리할 수 있다.
     running = {"file": [], "live": []}
     executor = ThreadPoolExecutor(max_workers=1 + args.live_slots)
     presence = Thread(target=report_presence, args=(args.api_url, token), daemon=True)

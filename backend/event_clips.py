@@ -47,6 +47,8 @@ class LiveEventClips:
         self.frames = deque(maxlen=(PRE_MS + POST_MS) // FRAME_MS + 16)
         self.pending = []
         self.executor = ThreadPoolExecutor(max_workers=1)
+        # 저장 중인 작업과 대기 작업을 합쳐 제한한다. 인코딩이 느릴 때 과거
+        # 프레임 묶음이 계속 쌓여 실시간 분석까지 지연되는 것을 막는다.
         self.slots = BoundedSemaphore(3)
         if not self.ffmpeg and not self.copy_clip:
             print("사건 영상 저장에는 H.264 인코더가 포함된 FFmpeg가 필요합니다.", flush=True)
@@ -68,6 +70,8 @@ class LiveEventClips:
 
     def start(self, timestamp, event_ids):
         if event_ids and (self.copy_clip or self.frames):
+            # 사건 ID는 이미 API가 발급했다. 같은 시각의 사건들은 이후 구간이
+            # 확보되면 하나의 영상을 만들고 각 사건 ID에 그 결과를 등록한다.
             self.pending.append((timestamp, event_ids))
 
     def submit(self, timestamp, event_ids):

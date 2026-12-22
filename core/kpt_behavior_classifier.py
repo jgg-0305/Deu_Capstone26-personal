@@ -272,6 +272,8 @@ class TrackBehaviorBuffer:
                     for tid in list(self._bufs):
                         self._forget(tid)
                 elif index == self._sample_index:
+                    # 같은 영상 슬롯의 다른 프레임은 화면 표시만 갱신한다. 같은 시점의
+                    # 관절을 여러 번 넣으면 동작 길이와 다음 추론 시각이 달라진다.
                     visible = {t["track_id"] for t in tracks if t.get("observed", True)
                                and (_encode(kpt_map.get(t["track_id"]), t["bbox"]) if features is None
                                     else features[t["track_id"]][:34]).any()}
@@ -392,6 +394,8 @@ class TrackBehaviorBuffer:
                 if early_confirmation and not due:
                     if raw_label == 6:
                         _, previous_score, retry_until = early_check
+                        # 두 점수 중 낮은 값이 기준을 넘어야 두 관측이 모두 유효하다.
+                        # 높은 한 번의 점수로 직전의 부족한 근거를 상쇄할 수 없다.
                         if min(raw_score, previous_score) >= self.confirmation_threshold:
                             self.inference_origins[tid] = (self.inference_count, raw_label, raw_score)
                             self._confirmed_action[tid] = (6, min(previous_score, raw_score))
