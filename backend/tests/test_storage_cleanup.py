@@ -24,6 +24,7 @@ from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
 
 from backend.api import app, database, resume_rtsp
+from backend.analysis_media import read_snapshot
 from backend.latest_status import LatestStatusCache, snapshot_version
 from redis.exceptions import ConnectionError as RedisConnectionError
 from backend.behavior_upload import bundled_behavior_artifact
@@ -84,6 +85,25 @@ class StorageCleanupTests(unittest.TestCase):
             db.execute("INSERT INTO auth_sessions(user_id, token_hash, expires_at) VALUES (%s, %s, now() + interval '1 hour')",
                        (user, hashlib.sha256(token.encode()).hexdigest()))
         return user, token
+
+    def test_preview_reuses_only_current_file_and_run(self):
+        source = self.source()
+        camera, run = source["camera"], source["run"]
+        path = self.folder / f"{camera}.analysis.json"
+        cache = LatestStatusCache(Mock())
+        path.write_text(json.dumps({"run_id": run, "image": "A"}))
+        with patch("backend.latest_status.read_snapshot", wraps=read_snapshot) as read:
+            for _ in range(3):
+                self.assertEqual(cache.preview(camera, run)["image"], "A")
+            self.assertEqual(read.call_count, 1)
+            self.assertIsNone(cache.preview(camera, str(uuid4())))
+            new = path.with_suffix(".part")
+            new.write_text(json.dumps({"run_id": run, "image": "B"}))
+            new.replace(path)
+            self.assertEqual(cache.preview(camera, run)["image"], "B")
+            path.unlink()
+            self.assertIsNone(cache.preview(camera, run))
+        cache.client.mget.assert_not_called()
 
     def test_batch_snapshot_preserves_json_for_preview_cached_summary_and_missing_file(self):
         preview, cached, missing = self.source(), self.source(), self.source()

@@ -3,7 +3,9 @@
 import json
 import logging
 import os
+from collections import OrderedDict
 from contextlib import contextmanager
+from threading import Lock
 from time import monotonic
 
 from redis import Redis
@@ -50,7 +52,8 @@ def read_statuses(rows, image_ids, cache=None):
         if run_id is None:
             statuses[camera_id] = None
         elif camera_id in image_ids:
-            statuses[camera_id] = read_snapshot(camera_id, run_id)
+            statuses[camera_id] = (cache.preview(camera_id, run_id) if cache is not None
+                                   else read_snapshot(camera_id, run_id))
         else:
             pending[camera_id] = run_id
     if not pending:
@@ -69,6 +72,32 @@ class LatestStatusCache:
     def __init__(self, client):
         self.client = client
         self.retry_at = 0.0
+        self._previews = OrderedDict()
+        self._preview_lock = Lock()
+
+    def preview(self, camera_id, run_id):
+        # 권한과 최신 실행은 매 요청마다 API에서 확인한다. 동일한 프레임을
+        # 여러 관제 화면이 요청할 때만 읽기 전용 JSON 객체를 재사용한다.
+        # 원본 이미지는 Redis에 저장하지 않고 프로세스 안에 채널별 한 장만 둔다.
+        version = snapshot_version(camera_id)
+        if version is None:
+            return read_snapshot(camera_id, run_id)
+        with self._preview_lock:
+            entry = self._previews.get(camera_id)
+            if entry and entry[:2] == (run_id, version):
+                self._previews.move_to_end(camera_id)
+                return entry[2]
+
+        # 파일 잠금 재시도 중에 다른 채널을 막지 않는다. 읽는 동안 교체된
+        # 파일과 실패 응답은 저장하지 않아 다음 요청에서 다시 확인한다.
+        snapshot = read_snapshot(camera_id, run_id)
+        if snapshot is not None and snapshot_version(camera_id) == version:
+            with self._preview_lock:
+                self._previews[camera_id] = (run_id, version, snapshot)
+                self._previews.move_to_end(camera_id)
+                if len(self._previews) > 8:
+                    self._previews.popitem(last=False)
+        return snapshot
 
     def read(self, pending):
         versions = {camera_id: snapshot_version(camera_id) for camera_id in pending}
